@@ -37,10 +37,21 @@ private final class IMETextAnnotationView: NSTextView {
 final class CaptureOverlayView: NSView, NSTextViewDelegate {
     struct Delegate {
         let onDidStartSelectionOnThisDisplay: (CGDirectDisplayID) -> Void
+        let onStartScrollCapture: (DisplayCaptureSnapshot, CGRect) -> Void
+        let onOCRImage: (CGImage) -> Void
+        let onTranslateImage: (CGImage) -> Void
         let onCopyImage: (CGImage) -> Void
         let onSaveImage: (CGImage, Bool) -> Void
         let onCopyHexColor: (String) -> Void
         let onCancelSession: () -> Void
+    }
+
+    /// Optional instant-action mode when triggered directly from Scroll/OCR/Translate shortcuts.
+    enum InstantAction {
+        case none
+        case manualScroll
+        case quickOCR
+        case quickTranslate
     }
 
     private enum SelectionResizeHandle: CaseIterable {
@@ -60,6 +71,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     let snapshot: DisplayCaptureSnapshot
     private let settings: AppSettings
+    private let instantAction: InstantAction
     private let delegate: Delegate
 
     private let annotationStore = AnnotationStore()
@@ -88,9 +100,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
-    init(snapshot: DisplayCaptureSnapshot, settings: AppSettings, delegate: Delegate) {
+    init(
+        snapshot: DisplayCaptureSnapshot,
+        settings: AppSettings,
+        instantAction: InstantAction = .none,
+        delegate: Delegate
+    ) {
         self.snapshot = snapshot
         self.settings = settings
+        self.instantAction = instantAction
         self.delegate = delegate
         super.init(frame: CGRect(origin: .zero, size: snapshot.displayBoundsCG.size))
         wantsLayer = true
@@ -180,6 +198,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 },
                 onRedo: { [weak self] in
                     self?.performRedo()
+                },
+                onScrollCapture: { [weak self] in
+                    self?.triggerScrollCapture()
+                },
+                onOCR: { [weak self] in
+                    self?.exportForOCR()
+                },
+                onTranslate: { [weak self] in
+                    self?.exportForTranslate()
                 },
                 onCancel: { [weak self] in
                     self?.delegate.onCancelSession()
@@ -701,10 +728,13 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         switch dragMode {
         case .pendingBoxOrWindowClick(_, let hoveredRect):
             selectionRect = hoveredRect
+            performInstantActionIfNeeded()
 
         case .drawingNewSelection:
             if let sel = selectionRect, sel.width < 6 || sel.height < 6 {
                 selectionRect = nil
+            } else {
+                performInstantActionIfNeeded()
             }
 
         case .drawingAnnotation:
@@ -1113,6 +1143,42 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             return
         }
         delegate.onSaveImage(rendered, showSavePanel)
+    }
+
+    private func triggerScrollCapture() {
+        commitInlineTextEditorIfNeeded()
+        guard let sel = selectionRect else { return }
+        delegate.onStartScrollCapture(snapshot, sel)
+    }
+
+    private func exportForOCR() {
+        guard let rendered = renderFinalImage() else {
+            delegate.onCancelSession()
+            return
+        }
+        delegate.onOCRImage(rendered)
+    }
+
+    private func exportForTranslate() {
+        guard let rendered = renderFinalImage() else {
+            delegate.onCancelSession()
+            return
+        }
+        delegate.onTranslateImage(rendered)
+    }
+
+    private func performInstantActionIfNeeded() {
+        guard selectionRect != nil else { return }
+        switch instantAction {
+        case .none:
+            break
+        case .manualScroll:
+            triggerScrollCapture()
+        case .quickOCR:
+            exportForOCR()
+        case .quickTranslate:
+            exportForTranslate()
+        }
     }
 
     // MARK: - Geometry Helpers

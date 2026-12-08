@@ -15,6 +15,15 @@ let package = Package(
         .executable(
             name: "SnipZL",
             targets: ["SnipZL"]
+        ),
+        // Out-of-process on-demand downloadable extension helpers (NOT bundled inside SnipZL.app)
+        .executable(
+            name: "snipzl-ocr-helper",
+            targets: ["SnipZLOCRHelper"]
+        ),
+        .executable(
+            name: "snipzl-translate-helper",
+            targets: ["SnipZLTranslateHelper"]
         )
     ],
     dependencies: [],
@@ -25,6 +34,9 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("Carbon"),
                 .linkedFramework("CoreGraphics"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("ImageIO"),
+                .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("CryptoKit")
@@ -36,7 +48,25 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("ScreenCaptureKit")
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("AVKit"),
+                .linkedFramework("Translation")
+            ]
+        ),
+        .executableTarget(
+            name: "SnipZLOCRHelper",
+            dependencies: ["SnipZLCore"],
+            linkerSettings: [
+                .linkedFramework("Vision"),
+                .linkedFramework("ImageIO")
+            ]
+        ),
+        .executableTarget(
+            name: "SnipZLTranslateHelper",
+            dependencies: ["SnipZLCore"],
+            linkerSettings: [
+                .linkedFramework("Translation"),
+                .linkedFramework("NaturalLanguage")
             ]
         ),
         .testTarget(

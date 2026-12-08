@@ -442,13 +442,26 @@ private struct ExtensionsSettingsTab: View {
         Task {
             defer { busyID = nil }
             do {
-                let meta = try await extensionManager.downloadAndInstall(
-                    id,
-                    manifestURLString: settings.extensionManifestURL
-                )
-                noticeText = "已安装 \(id.displayName) v\(meta.version)（SHA-256 校验通过）。"
+                let meta: InstalledExtensionMetadata
+                do {
+                    meta = try await extensionManager.downloadAndInstall(
+                        id,
+                        manifestURLString: settings.extensionManifestURL
+                    )
+                } catch {
+                    if let localFallback = ExtensionWorkflowCoordinator.localDevManifestURLString() {
+                        meta = try await extensionManager.downloadAndInstall(
+                            id,
+                            manifestURLString: localFallback
+                        )
+                    } else {
+                        throw error
+                    }
+                }
+                let kb = max(1, meta.sizeBytes / 1024)
+                noticeText = "已安装 \(id.displayName) v\(meta.version)（\(kb) KB，SHA-256 校验通过）。"
             } catch {
-                noticeText = "「\(id.displayName)」暂无法从远端下载：\(error.localizedDescription)（扩展资产将在 Phase 2 发布至 Releases）"
+                noticeText = "「\(id.displayName)」下载失败：\(error.localizedDescription)（本地调试可先运行 ./scripts/package-extensions.sh 生成离线清单）"
             }
         }
     }

@@ -1,0 +1,159 @@
+import AVFoundation
+import CoreGraphics
+import Foundation
+
+public enum VideoTrimError: LocalizedError, Sendable {
+    case invalidRange
+    case exportSessionCreationFailed
+    case exportFailed(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidRange:
+            return "裁剪区间无效，结束时间必须大于开始时间。"
+        case .exportSessionCreationFailed:
+            return "无法创建视频导出管线。"
+        case .exportFailed(let reason):
+            return "视频导出失败：\(reason)"
+        }
+    }
+}
+
+public struct VideoAssetMetadata: Sendable, Equatable {
+    public let durationSeconds: Double
+    public let width: Int
+    public let height: Int
+    public let fileSizeBytes: Int64
+
+    public init(durationSeconds: Double, width: Int, height: Int, fileSizeBytes: Int64) {
+        self.durationSeconds = durationSeconds
+        self.width = width
+        self.height = height
+        self.fileSizeBytes = fileSizeBytes
+    }
+}
+
+/// Zero-FFmpeg native AVFoundation video inspector, filmstrip generator, and lossless/hardware trim exporter.
+public enum VideoTrimExporter {
+    public static func loadMetadata(for url: URL) async throws -> VideoAssetMetadata {
+        let asset = AVURLAsset(url: url)
+        let duration = try await asset.load(.duration)
+        let videoTracks = try await asset.loadTracks(withMediaType: .video)
+
+        var width = 0
+        var height = 0
+        if let firstTrack = videoTracks.first {
+            let naturalSize = try await firstTrack.load(.naturalSize)
+            let transform = try await firstTrack.load(.preferredTransform)
+            let transformed = naturalSize.applying(transform)
+            width = Int(abs(transformed.width).rounded())
+            height = Int(abs(transformed.height).rounded())
+        }
+
+        let fileSize = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value ?? 0
+
+        return VideoAssetMetadata(
+            durationSeconds: max(0, duration.seconds.isFinite ? duration.seconds : 0),
+            width: width,
+            height: height,
+            fileSizeBytes: fileSize
+        )
+    }
+
+    /// Generates evenly spaced filmstrip thumbnails for the trimmer timeline.
+    public static func generateFilmstrip(
+        for url: URL,
+        frameCount: Int = 10,
+        maxThumbnailHeight: CGFloat = 96
+    ) async -> [CGImage] {
+        let asset = AVURLAsset(url: url)
+        guard let duration = try? await asset.load(.duration),
+              duration.seconds.isFinite,
+              duration.seconds > 0.05 else {
+            return []
+        }
+
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 240, height: maxThumbnailHeight)
+        generator.requestedTimeToleranceBefore = CMTime(seconds: 0.25, preferredTimescale: 600)
+        generator.requestedTimeToleranceAfter = CMTime(seconds: 0.25, preferredTimescale: 600)
+
+        let count = max(1, frameCount)
+        var images: [CGImage] = []
+        images.reserveCapacity(count)
+
+        for idx in 0..<count {
+            let fraction = count == 1 ? 0.0 : Double(idx) / Double(count - 1)
+            let sec = min(duration.seconds - 0.02, max(0, duration.seconds * fraction))
+            let time = CMTime(seconds: sec, preferredTimescale: 600)
+            if let result = try? await generator.image(at: time) {
+                images.append(result.image)
+            }
+        }
+        return images
+    }
+
+    /// Exports a trimmed `[startSeconds, endSeconds]` clip to `outputURL`.
+    /// Prefers `AVAssetExportPresetPassthrough` for instant lossless remuxing, falling back to hardware re-encode if needed.
+    public static func trimVideo(
+        sourceURL: URL,
+        startSeconds: Double,
+        endSeconds: Double,
+        outputURL: URL,
+        preferPassthrough: Bool = true
+    ) async throws -> URL {
+        guard endSeconds > startSeconds + 0.05 else {
+            throw VideoTrimError.invalidRange
+        }
+
+        try FileManager.default.createDirectory(
+            at: outputURL.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        if FileManager.default.fileExists(atPath: outputURL.path) {
+            try? FileManager.default.removeItem(at: outputURL)
+        }
+
+        let asset = AVURLAsset(url: sourceURL)
+        let start = CMTime(seconds: max(0, startSeconds), preferredTimescale: 600)
+        let end = CMTime(seconds: endSeconds, preferredTimescale: 600)
+        let timeRange = CMTimeRange(start: start, end: end)
+
+        let presets = preferPassthrough
+            ? [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
+            : [AVAssetExportPresetHighestQuality]
+
+        var lastError: Error?
+        for preset in presets {
+            guard let session = AVAssetExportSession(asset: asset, presetName: preset) else {
+                continue
+            }
+            session.timeRange = timeRange
+            session.shouldOptimizeForNetworkUse = true
+
+            do {
+                if FileManager.default.fileExists(atPath: outputURL.path) {
+                    try? FileManager.default.removeItem(at: outputURL)
+                }
+                try await session.export(to: outputURL, as: .mp4)
+                return outputURL
+            } catch {
+                lastError = error
+            }
+        }
+
+        if let lastError {
+            throw VideoTrimError.exportFailed(lastError.localizedDescription)
+        }
+        throw VideoTrimError.exportSessionCreationFailed
+    }
+
+    /// Formats seconds cleanly as `mm:ss.S` (e.g. `01:08.4`).
+    public static func formatTimecode(_ seconds: Double) -> String {
+        let clamped = max(0, seconds.isFinite ? seconds : 0)
+        let mins = Int(clamped) / 60
+        let secs = clamped - Double(mins * 60)
+        return String(format: "%02d:%04.1f", mins, secs)
+    }
+}

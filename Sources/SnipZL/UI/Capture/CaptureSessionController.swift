@@ -3,7 +3,7 @@ import SnipZLCore
 import UniformTypeIdentifiers
 
 /// Orchestrates multi-display frozen screenshot capture, interactive region/window selection,
-/// vector annotations, Retina export (clipboard / file), and strict zero-leak teardown.
+/// vector annotations, manual scrolling capture transition, Retina export, and strict zero-leak teardown.
 @MainActor
 final class CaptureSessionController {
     enum Mode {
@@ -20,19 +20,43 @@ final class CaptureSessionController {
             case .quickTranslate: return "快捷截图翻译"
             }
         }
+
+        var instantAction: CaptureOverlayView.InstantAction {
+            switch self {
+            case .areaOrWindow: return .none
+            case .manualScroll: return .manualScroll
+            case .quickOCR: return .quickOCR
+            case .quickTranslate: return .quickTranslate
+            }
+        }
     }
 
     private let mode: Mode
     private let settings: AppSettings
+    private let sessionManager: SessionManager
+    private let onOCRImage: (CGImage) -> Void
+    private let onTranslateImage: (CGImage) -> Void
     private let onFinish: () -> Void
 
     private var entries: [(panel: CaptureOverlayPanel, view: CaptureOverlayView)] = []
+    private var scrollController: ScrollCaptureController?
+    private var scrollResultWindow: ScrollResultWindowController?
     private var captureTask: Task<Void, Never>?
     private var isFinished = false
 
-    init(mode: Mode, settings: AppSettings, onFinish: @escaping () -> Void) {
+    init(
+        mode: Mode,
+        settings: AppSettings,
+        sessionManager: SessionManager,
+        onOCRImage: @escaping (CGImage) -> Void,
+        onTranslateImage: @escaping (CGImage) -> Void,
+        onFinish: @escaping () -> Void
+    ) {
         self.mode = mode
         self.settings = settings
+        self.sessionManager = sessionManager
+        self.onOCRImage = onOCRImage
+        self.onTranslateImage = onTranslateImage
         self.onFinish = onFinish
     }
 
@@ -67,9 +91,21 @@ final class CaptureSessionController {
             let view = CaptureOverlayView(
                 snapshot: snapshot,
                 settings: settings,
+                instantAction: mode.instantAction,
                 delegate: CaptureOverlayView.Delegate(
                     onDidStartSelectionOnThisDisplay: { [weak self] activeDisplayID in
                         self?.clearSelectionsOnOtherDisplays(except: activeDisplayID)
+                    },
+                    onStartScrollCapture: { [weak self] snap, rect in
+                        self?.transitionToManualScrollCapture(snapshot: snap, regionLocalFlipped: rect)
+                    },
+                    onOCRImage: { [weak self] cgImage in
+                        self?.finishSession()
+                        self?.onOCRImage(cgImage)
+                    },
+                    onTranslateImage: { [weak self] cgImage in
+                        self?.finishSession()
+                        self?.onTranslateImage(cgImage)
                     },
                     onCopyImage: { [weak self] cgImage in
                         self?.handleCopyImage(cgImage)
@@ -111,6 +147,61 @@ final class CaptureSessionController {
         }
     }
 
+    // MARK: - Manual Scroll Capture Transition
+
+    private func transitionToManualScrollCapture(snapshot: DisplayCaptureSnapshot, regionLocalFlipped: CGRect) {
+        let displayID = snapshot.displayID
+        let screen = snapshot.screen
+
+        // Immediately release frozen full-screen overlays so the underlying app receives real scrolling!
+        teardownOverlaysOnly()
+        sessionManager.transition(to: .scrollingCapture)
+
+        let controller = ScrollCaptureController(
+            displayID: displayID,
+            screen: screen,
+            regionLocalFlipped: regionLocalFlipped,
+            settings: settings,
+            onCompleteImage: { [weak self] longImage in
+                self?.presentScrollResultWindow(longImage)
+            },
+            onCancel: { [weak self] in
+                self?.finishSession()
+            }
+        )
+        scrollController = controller
+        controller.start()
+    }
+
+    private func presentScrollResultWindow(_ longImage: CGImage) {
+        scrollController = nil
+
+        let resultWindow = ScrollResultWindowController(
+            image: longImage,
+            onCopy: { [weak self] img in
+                self?.handleCopyImage(img)
+            },
+            onSave: { [weak self] img, saveAs in
+                self?.handleSaveImage(img, showSavePanel: saveAs)
+            },
+            onOCR: { [weak self] img in
+                self?.finishSession()
+                self?.onOCRImage(img)
+            },
+            onTranslate: { [weak self] img in
+                self?.finishSession()
+                self?.onTranslateImage(img)
+            },
+            onClose: { [weak self] in
+                self?.scrollResultWindow = nil
+                self?.finishSession()
+            }
+        )
+        scrollResultWindow = resultWindow
+        NSApp.activate(ignoringOtherApps: true)
+        resultWindow.showWindow(nil)
+    }
+
     // MARK: - Export Actions
 
     private func handleCopyImage(_ cgImage: CGImage) {
@@ -146,14 +237,15 @@ final class CaptureSessionController {
         let format = settings.imageFormat
         let quality = settings.jpegQuality
         let defaultDir = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
-        let defaultName = settings.makeFileName(type: "screenshot", fileExtension: format.fileExtension)
+        let prefix = (mode == .manualScroll || scrollResultWindow != nil) ? "scroll" : "screenshot"
+        let defaultName = settings.makeFileName(type: prefix, fileExtension: format.fileExtension)
 
         guard let encoded = AnnotationRenderer.encode(image: cgImage, format: format, jpegQuality: quality) else {
             finishSession()
             return
         }
 
-        // Tear down full-screen overlays BEFORE presenting any Save dialog so dialogs are never occluded.
+        // Tear down overlays BEFORE presenting Save As dialog.
         finishSession()
 
         if showSavePanel {
@@ -226,11 +318,9 @@ final class CaptureSessionController {
         onFinish()
     }
 
-    /// Explicitly destroys every full-screen overlay panel and Retina CGImage backing store.
-    func teardown() {
+    private func teardownOverlaysOnly() {
         captureTask?.cancel()
         captureTask = nil
-
         for entry in entries {
             entry.view.teardown()
             entry.panel.contentView = nil
@@ -240,11 +330,20 @@ final class CaptureSessionController {
         entries.removeAll()
         NSCursor.arrow.set()
     }
+
+    /// Explicitly destroys all panels, scroll capture streams, result windows, and Retina CGImages.
+    func teardown() {
+        teardownOverlaysOnly()
+        scrollController?.teardown()
+        scrollController = nil
+        scrollResultWindow?.close()
+        scrollResultWindow = nil
+    }
 }
 
 /// Ultra-lightweight self-destructing HUD toast (holds zero memory after fade-out).
 @MainActor
-private final class EphemeralToastHUD {
+final class EphemeralToastHUD {
     private static var activePanel: NSPanel?
 
     static func show(_ message: String) {
@@ -295,7 +394,7 @@ private final class EphemeralToastHUD {
         activePanel = panel
 
         Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(1500))
+            try? await Task.sleep(for: .milliseconds(1600))
             if activePanel === panel {
                 panel.contentView = nil
                 panel.close()

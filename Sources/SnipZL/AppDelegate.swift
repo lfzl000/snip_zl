@@ -1,5 +1,6 @@
 import AppKit
 import SnipZLCore
+import UniformTypeIdentifiers
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -7,11 +8,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let sessionManager = SessionManager()
     let hotkeyManager = GlobalHotkeyManager()
     let extensionManager = ExtensionManager()
+    private lazy var extensionWorkflow = ExtensionWorkflowCoordinator(
+        settings: settings,
+        extensionManager: extensionManager
+    )
 
     private var menuBarController: MenuBarController?
     private var settingsWindowController: SettingsWindowController?
     private var captureController: CaptureSessionController?
     private var recordingController: RecordingSessionController?
+    private var standaloneTrimmerController: VideoTrimmerWindowController?
     private var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -55,6 +61,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
             self.wakeObserver = nil
         }
+        extensionWorkflow.teardown()
+        standaloneTrimmerController?.close()
+        standaloneTrimmerController = nil
         sessionManager.endCurrentSession()
         hotkeyManager.unregisterAll()
     }
@@ -97,6 +106,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = CaptureSessionController(
             mode: mode,
             settings: settings,
+            sessionManager: sessionManager,
+            onOCRImage: { [weak self] cgImage in
+                self?.extensionWorkflow.runOCR(on: cgImage, autoTranslate: false)
+            },
+            onTranslateImage: { [weak self] cgImage in
+                self?.extensionWorkflow.runOCR(on: cgImage, autoTranslate: true)
+            },
             onFinish: { [weak self] in
                 self?.sessionManager.endCurrentSession()
             }
@@ -113,25 +129,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startExtensionFlow(_ extensionID: ExtensionID) {
-        let missing = ([extensionID] + extensionID.dependencies).filter { !extensionManager.isInstalled($0) }
-        if !missing.isEmpty {
-            let names = missing.map(\.displayName).joined(separator: "、")
-            let alert = NSAlert()
-            alert.messageText = "需要下载按需扩展模块"
-            alert.informativeText = "「\(extensionID.displayName)」属于非核心按需下载扩展，当前尚未安装：\(names)。\n\n下载后将存放在独立扩展目录并采用隔离进程运行，不影响主程序体积与后台待机内存。"
-            alert.alertStyle = .informational
-            alert.addButton(withTitle: "前往扩展管理下载")
-            alert.addButton(withTitle: "取消")
-
-            NSApp.activate(ignoringOtherApps: true)
-            if alert.runModal() == .alertFirstButtonReturn {
-                openSettings(initialTab: .extensions)
-            }
-            return
+        let required = (extensionID == .translate) ? [ExtensionID.ocr, .translate] : [.ocr]
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            guard await self.extensionWorkflow.ensureExtensionsInstalled(required) else { return }
+            guard self.ensureScreenRecordingPermission(featureName: extensionID.displayName) else { return }
+            self.startScreenshotCapture(mode: extensionID == .ocr ? .quickOCR : .quickTranslate)
         }
-
-        guard ensureScreenRecordingPermission(featureName: extensionID.displayName) else { return }
-        startScreenshotCapture(mode: extensionID == .ocr ? .quickOCR : .quickTranslate)
     }
 
     private func toggleRecordingFlow() {
@@ -172,10 +176,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
-        let alert = NSAlert()
-        alert.messageText = "视频裁剪模块已就绪（骨架阶段）"
-        alert.informativeText = "已选中视频：\(url.lastPathComponent)\nPhase 2 将在此接入原生 AVFoundation 胶片时间轴无损裁剪窗口。"
-        alert.runModal()
+        standaloneTrimmerController?.close()
+        let controller = VideoTrimmerWindowController(
+            videoURL: url,
+            isTemporaryRecording: false,
+            settings: settings,
+            onClose: { [weak self] in
+                self?.standaloneTrimmerController = nil
+                if self?.sessionManager.state == .videoTrimming {
+                    self?.sessionManager.endCurrentSession()
+                }
+            }
+        )
+
+        if sessionManager.state == .idle {
+            sessionManager.begin(.videoTrimming) { [weak self] in
+                self?.standaloneTrimmerController?.close()
+                self?.standaloneTrimmerController = nil
+            }
+        }
+
+        standaloneTrimmerController = controller
+        NSApp.activate(ignoringOtherApps: true)
+        controller.showWindow(nil)
     }
 
     private func openSettings(initialTab: SettingsTab) {

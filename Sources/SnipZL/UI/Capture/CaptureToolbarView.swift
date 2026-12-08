@@ -13,6 +13,9 @@ final class CaptureToolbarView: NSView {
         let onSelectBackdrop: (TextBackdropStyle) -> Void
         let onUndo: () -> Void
         let onRedo: () -> Void
+        let onScrollCapture: () -> Void
+        let onOCR: () -> Void
+        let onTranslate: () -> Void
         let onCancel: () -> Void
         let onSave: () -> Void
         let onCopy: () -> Void
@@ -186,6 +189,15 @@ final class CaptureToolbarView: NSView {
         redoButton = makeIconButton(symbol: "arrow.uturn.forward", tooltip: "重做 (⌘⇧Z)", action: #selector(handleRedo))
         stack.addArrangedSubview(undoButton)
         stack.addArrangedSubview(redoButton)
+
+        stack.addArrangedSubview(makeDivider())
+
+        let scrollBtn = makeIconButton(symbol: "arrow.down.to.line", tooltip: "滚动长截图（手动穿透滚动）", action: #selector(handleScrollCapture))
+        let ocrBtn = makeIconButton(symbol: "doc.text.viewfinder", tooltip: "文字提取 OCR（按需扩展）", action: #selector(handleOCR))
+        let translateBtn = makeIconButton(symbol: "translate", tooltip: "截图翻译（按需扩展）", action: #selector(handleTranslate))
+        stack.addArrangedSubview(scrollBtn)
+        stack.addArrangedSubview(ocrBtn)
+        stack.addArrangedSubview(translateBtn)
 
         stack.addArrangedSubview(makeDivider())
 
@@ -396,6 +408,9 @@ final class CaptureToolbarView: NSView {
 
     @objc private func handleUndo() { callbacks.onUndo() }
     @objc private func handleRedo() { callbacks.onRedo() }
+    @objc private func handleScrollCapture() { callbacks.onScrollCapture() }
+    @objc private func handleOCR() { callbacks.onOCR() }
+    @objc private func handleTranslate() { callbacks.onTranslate() }
     @objc private func handleCancel() { callbacks.onCancel() }
     @objc private func handleSave() { callbacks.onSave() }
     @objc private func handleCopy() { callbacks.onCopy() }
