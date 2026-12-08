@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 openExtensions: { [weak self] in self?.openSettings(initialTab: .extensions) },
                 openSettings: { [weak self] in self?.openSettings(initialTab: .general) },
                 openPermissions: { [weak self] in self?.openSettings(initialTab: .permissions) },
+                cancelCurrentSession: { [weak self] in self?.sessionManager.endCurrentSession() },
                 toggleLaunchAtLogin: { [weak self] in self?.toggleLaunchAtLogin() },
                 quitApp: { NSApp.terminate(nil) }
             )
@@ -100,6 +101,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startScreenshotCapture(mode: CaptureSessionController.Mode) {
+        if sessionManager.state == .recording || sessionManager.state == .recordingPaused {
+            EphemeralToastHUD.show("正在录屏中，请先停止录屏再截图")
+            return
+        }
+
+        // Self-heal: cleanly tear down any lingering non-recording selection/settings session so screenshot is NEVER locked out!
+        if sessionManager.state != .idle {
+            sessionManager.endCurrentSession()
+        }
+
         guard ensureScreenRecordingPermission(featureName: mode.displayName) else { return }
 
         let targetState: AppSessionState = (mode == .manualScroll) ? .scrollingCapture : .capturing
@@ -142,6 +153,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if sessionManager.state == .recording || sessionManager.state == .recordingPaused {
             recordingController?.stopRecording()
             return
+        }
+
+        // Pressing ⌥+R again while selecting cancels selection cleanly instead of getting stuck!
+        if sessionManager.state == .recordSelecting {
+            sessionManager.endCurrentSession()
+            return
+        }
+
+        if sessionManager.state != .idle {
+            sessionManager.endCurrentSession()
         }
 
         guard ensureScreenRecordingPermission(featureName: "录制屏幕") else { return }

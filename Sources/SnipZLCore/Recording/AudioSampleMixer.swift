@@ -15,6 +15,7 @@ public final class AudioSampleMixer {
 
     private var outputFormatDesc: CMAudioFormatDescription?
     private var basePTS: CMTime?
+    private var lastEmittedEndPTS: CMTime = .invalid
     private var emittedSampleCount: Int64 = 0
 
     /// Maximum buffered samples (~0.5s) to prevent unbounded memory growth if one stream stalls.
@@ -32,6 +33,7 @@ public final class AudioSampleMixer {
         micLeft.removeAll(keepingCapacity: false)
         micRight.removeAll(keepingCapacity: false)
         basePTS = nil
+        lastEmittedEndPTS = .invalid
         emittedSampleCount = 0
     }
 
@@ -71,8 +73,8 @@ public final class AudioSampleMixer {
         }
 
         if !bothStreamsEnabled {
-            // Single active audio source: normalize to stereo Float32 with monotonic timestamps.
-            return makeOutputSampleBuffer(left: left, right: right)
+            // Single active audio source: use its real adjustedPTS (clamped strictly monotonic) so silence gaps stay synced!
+            return makeOutputSampleBuffer(left: left, right: right, explicitPTS: adjustedPTS)
         }
 
         if isMicrophone {
@@ -193,7 +195,7 @@ public final class AudioSampleMixer {
         }
     }
 
-    private func makeOutputSampleBuffer(left: [Float], right: [Float]) -> CMSampleBuffer? {
+    private func makeOutputSampleBuffer(left: [Float], right: [Float], explicitPTS: CMTime? = nil) -> CMSampleBuffer? {
         guard let formatDesc = outputFormatDesc else { return nil }
         let frameCount = min(left.count, right.count)
         guard frameCount > 0 else { return nil }
@@ -230,9 +232,20 @@ public final class AudioSampleMixer {
         }
         guard copyStatus == kCMBlockBufferNoErr else { return nil }
 
-        let startBase = basePTS ?? .zero
-        let offsetTime = CMTime(value: emittedSampleCount, timescale: CMTimeScale(sampleRate))
-        let pts = CMTimeAdd(startBase, offsetTime)
+        var pts: CMTime
+        if let explicitPTS, explicitPTS.isValid {
+            pts = explicitPTS
+        } else {
+            let startBase = basePTS ?? .zero
+            let offsetTime = CMTime(value: emittedSampleCount, timescale: CMTimeScale(sampleRate))
+            pts = CMTimeAdd(startBase, offsetTime)
+        }
+        // Guarantee strictly monotonic audio PTS so AVAssetWriter never rejects out-of-order buffers
+        if lastEmittedEndPTS.isValid, CMTimeCompare(pts, lastEmittedEndPTS) < 0 {
+            pts = lastEmittedEndPTS
+        }
+        let bufferDuration = CMTime(value: Int64(frameCount), timescale: CMTimeScale(sampleRate))
+        lastEmittedEndPTS = CMTimeAdd(pts, bufferDuration)
         emittedSampleCount += Int64(frameCount)
 
         var timing = CMSampleTimingInfo(

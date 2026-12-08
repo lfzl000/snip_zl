@@ -2,7 +2,6 @@ import AppKit
 import AVFoundation
 import Carbon
 import SnipZLCore
-import SwiftUI
 
 /// Click-through red border drawn OUTSIDE the active recording area (excluded from ScreenCaptureKit output).
 private final class RecordingBorderView: NSView {
@@ -19,72 +18,163 @@ private final class RecordingBorderView: NSView {
     }
 }
 
+/// Pure AppKit floating recording control pill: guarantees instant 1-click response on Pause/Stop/Discard
+/// even while other applications remain focused (zero SwiftUI nonactivatingPanel click-swallowing).
 @MainActor
-private final class RecordingHUDState: ObservableObject {
-    @Published var elapsedSeconds: Int = 0
-    @Published var isPaused: Bool = false
-    @Published var audioSummary: String = ""
+private final class RecordingFloatingHUDView: NSView {
+    private let onTogglePause: () -> Void
+    private let onStop: () -> Void
+    private let onDiscard: () -> Void
 
-    var formattedElapsed: String {
-        String(format: "%02d:%02d", elapsedSeconds / 60, elapsedSeconds % 60)
+    private let glass = NSVisualEffectView()
+    private let statusDot = NSView()
+    private let timeLabel = NSTextField(labelWithString: "00:00")
+    private let audioLabel = NSTextField(labelWithString: "")
+    private let pauseBtn = NSButton()
+    private let stopBtn = NSButton()
+    private let discardBtn = NSButton()
+
+    init(
+        audioSummary: String,
+        onTogglePause: @escaping () -> Void,
+        onStop: @escaping () -> Void,
+        onDiscard: @escaping () -> Void
+    ) {
+        self.onTogglePause = onTogglePause
+        self.onStop = onStop
+        self.onDiscard = onDiscard
+        super.init(frame: .zero)
+        wantsLayer = true
+        buildUI(audioSummary: audioSummary)
     }
-}
 
-private struct RecordingFloatingControlBar: View {
-    @ObservedObject var state: RecordingHUDState
-    let onTogglePause: () -> Void
-    let onStop: () -> Void
-    let onCancelDiscard: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Circle()
-                .fill(state.isPaused ? Color.orange : Color.red)
-                .frame(width: 9, height: 9)
-
-            Text(state.formattedElapsed)
-                .font(.system(.body, design: .monospaced).weight(.semibold))
-                .foregroundStyle(.white)
-
-            Text(state.audioSummary)
-                .font(.caption2)
-                .foregroundStyle(.white.opacity(0.72))
-
-            Divider().frame(height: 16)
-
-            Button {
-                onTogglePause()
-            } label: {
-                Image(systemName: state.isPaused ? "play.fill" : "pause.fill")
-                    .foregroundStyle(.white)
-            }
-            .buttonStyle(.plain)
-            .help("暂停 / 继续 (⌥⇧R)")
-
-            Button {
-                onStop()
-            } label: {
-                Label("停止", systemImage: "stop.fill")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.small)
-
-            Button {
-                onCancelDiscard()
-            } label: {
-                Image(systemName: "trash")
-                    .foregroundStyle(.white.opacity(0.8))
-            }
-            .buttonStyle(.plain)
-            .help("取消并丢弃录屏")
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
-        .environment(\.colorScheme, .dark)
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
     }
+
+    private func buildUI(audioSummary: String) {
+        glass.material = .hudWindow
+        glass.blendingMode = .behindWindow
+        glass.state = .active
+        glass.appearance = NSAppearance(named: .darkAqua)
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = 20
+        glass.layer?.masksToBounds = true
+        glass.layer?.borderColor = NSColor(white: 1, alpha: 0.18).cgColor
+        glass.layer?.borderWidth = 0.8
+        addSubview(glass)
+
+        statusDot.wantsLayer = true
+        statusDot.layer?.cornerRadius = 4.5
+        statusDot.layer?.backgroundColor = NSColor.systemRed.cgColor
+        statusDot.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            statusDot.widthAnchor.constraint(equalToConstant: 9),
+            statusDot.heightAnchor.constraint(equalToConstant: 9)
+        ])
+
+        timeLabel.font = .monospacedDigitSystemFont(ofSize: 13.5, weight: .semibold)
+        timeLabel.textColor = .white
+
+        audioLabel.stringValue = audioSummary
+        audioLabel.font = .systemFont(ofSize: 11)
+        audioLabel.textColor = NSColor(white: 1, alpha: 0.72)
+
+        let div = NSView()
+        div.wantsLayer = true
+        div.layer?.backgroundColor = NSColor(white: 1, alpha: 0.2).cgColor
+        div.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            div.widthAnchor.constraint(equalToConstant: 1),
+            div.heightAnchor.constraint(equalToConstant: 18)
+        ])
+
+        pauseBtn.image = NSImage(systemSymbolName: "pause.fill", accessibilityDescription: "暂停")
+        pauseBtn.imagePosition = .imageOnly
+        pauseBtn.isBordered = false
+        pauseBtn.contentTintColor = .white
+        pauseBtn.wantsLayer = true
+        pauseBtn.layer?.cornerRadius = 6
+        pauseBtn.layer?.backgroundColor = NSColor(white: 1, alpha: 0.12).cgColor
+        pauseBtn.toolTip = "暂停 / 继续 (⌥⇧R)"
+        pauseBtn.target = self
+        pauseBtn.action = #selector(handlePause)
+        pauseBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            pauseBtn.widthAnchor.constraint(equalToConstant: 28),
+            pauseBtn.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        stopBtn.title = " 停止"
+        stopBtn.image = NSImage(systemSymbolName: "stop.fill", accessibilityDescription: "停止")
+        stopBtn.imagePosition = .imageLeading
+        stopBtn.isBordered = false
+        stopBtn.font = .systemFont(ofSize: 12, weight: .semibold)
+        stopBtn.contentTintColor = .white
+        stopBtn.wantsLayer = true
+        stopBtn.layer?.cornerRadius = 6
+        stopBtn.layer?.backgroundColor = NSColor.systemRed.cgColor
+        stopBtn.toolTip = "停止录屏 (⌥R)"
+        stopBtn.target = self
+        stopBtn.action = #selector(handleStop)
+        stopBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stopBtn.widthAnchor.constraint(equalToConstant: 64),
+            stopBtn.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        discardBtn.image = NSImage(systemSymbolName: "trash", accessibilityDescription: "丢弃")
+        discardBtn.imagePosition = .imageOnly
+        discardBtn.isBordered = false
+        discardBtn.contentTintColor = NSColor(white: 1, alpha: 0.85)
+        discardBtn.wantsLayer = true
+        discardBtn.layer?.cornerRadius = 6
+        discardBtn.layer?.backgroundColor = NSColor(white: 1, alpha: 0.10).cgColor
+        discardBtn.toolTip = "取消并丢弃录屏"
+        discardBtn.target = self
+        discardBtn.action = #selector(handleDiscard)
+        discardBtn.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            discardBtn.widthAnchor.constraint(equalToConstant: 28),
+            discardBtn.heightAnchor.constraint(equalToConstant: 26)
+        ])
+
+        let stack = NSStackView(views: [
+            statusDot, timeLabel, audioLabel, div, pauseBtn, stopBtn, discardBtn
+        ])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 8
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 14, bottom: 7, right: 12)
+
+        glass.addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: glass.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: glass.bottomAnchor)
+        ])
+
+        glass.layoutSubtreeIfNeeded()
+        let size = stack.fittingSize
+        glass.frame = NSRect(origin: .zero, size: size)
+        frame = NSRect(origin: .zero, size: size)
+    }
+
+    func update(elapsedSeconds: Int, isPaused: Bool) {
+        timeLabel.stringValue = String(format: "%02d:%02d", elapsedSeconds / 60, elapsedSeconds % 60)
+        statusDot.layer?.backgroundColor = (isPaused ? NSColor.systemOrange : NSColor.systemRed).cgColor
+        pauseBtn.image = NSImage(
+            systemSymbolName: isPaused ? "play.fill" : "pause.fill",
+            accessibilityDescription: isPaused ? "继续" : "暂停"
+        )
+    }
+
+    @objc private func handlePause() { onTogglePause() }
+    @objc private func handleStop() { onStop() }
+    @objc private func handleDiscard() { onDiscard() }
 }
 
 /// Complete Ephemeral Screen Recording lifecycle coordinator:
@@ -97,6 +187,8 @@ final class RecordingSessionController {
     private let onFinished: () -> Void
 
     private var selectionPanels: [(panel: RecordSelectionOverlayPanel, view: RecordSelectionOverlayView)] = []
+    private var selectionEscMonitor: Any?
+
     private var countdownPanel: NSPanel?
     private var countdownTask: Task<Void, Never>?
     private var countdownEscMonitor: Any?
@@ -104,7 +196,9 @@ final class RecordingSessionController {
     private var borderPanel: NSPanel?
     private var borderView: RecordingBorderView?
     private var hudPanel: NSPanel?
-    private let hudState = RecordingHUDState()
+    private var hudView: RecordingFloatingHUDView?
+    private var elapsedSeconds: Int = 0
+    private var isPaused: Bool = false
     private var timerTask: Task<Void, Never>?
 
     private var recorderEngine: ScreenRecorderEngine?
@@ -171,6 +265,15 @@ final class RecordingSessionController {
             }
         }
 
+        // Global Escape fallback ensures selection can ALWAYS be dismissed even if focus shifts elsewhere.
+        selectionEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            if event.keyCode == UInt16(kVK_Escape) {
+                Task { @MainActor in
+                    self?.finishAll()
+                }
+            }
+        }
+
         NSApp.activate(ignoringOtherApps: true)
         for entry in selectionPanels {
             entry.panel.orderFrontRegardless()
@@ -199,7 +302,6 @@ final class RecordingSessionController {
             return
         }
 
-        // Show crisp translucent countdown centered over the chosen region; Esc cancels cleanly
         let regionAppKit = appKitRect(fromLocalFlipped: selection.regionLocalFlipped, on: selection.screen)
         let boxSize: CGFloat = 120
         let boxFrame = NSRect(
@@ -316,6 +418,7 @@ final class RecordingSessionController {
                 self.presentRecordingUI(for: selection, audioSummary: config.audio.modeSummary)
                 self.startElapsedTimer()
             } catch {
+                self.recorderEngine = nil
                 self.showRecordingError(error)
                 self.finishAll()
             }
@@ -325,7 +428,6 @@ final class RecordingSessionController {
     private func presentRecordingUI(for selection: RecordSelectionOverlayView.SelectionResult, audioSummary: String) {
         let regionAppKit = appKitRect(fromLocalFlipped: selection.regionLocalFlipped, on: selection.screen)
 
-        // Show red click-through outline outside region (skipped for full-screen to stay unobtrusive)
         if case .region = selection.target {
             let outerFrame = regionAppKit.insetBy(dx: -4, dy: -4)
             let bPanel = NSPanel(
@@ -348,19 +450,16 @@ final class RecordingSessionController {
             borderView = bView
         }
 
-        // Floating control pill (excluded from SCStream because own app is excluded!)
-        hudState.elapsedSeconds = 0
-        hudState.isPaused = false
-        hudState.audioSummary = audioSummary
+        elapsedSeconds = 0
+        isPaused = false
 
-        let hudView = RecordingFloatingControlBar(
-            state: hudState,
+        let floatingView = RecordingFloatingHUDView(
+            audioSummary: audioSummary,
             onTogglePause: { [weak self] in self?.togglePause() },
             onStop: { [weak self] in self?.stopRecording() },
-            onCancelDiscard: { [weak self] in self?.cancelAndDiscardRecording() }
+            onDiscard: { [weak self] in self?.cancelAndDiscardRecording() }
         )
-        let host = NSHostingView(rootView: hudView)
-        let size = host.fittingSize
+        let size = floatingView.frame.size
 
         let screenFrame = selection.screen.frame
         let x = max(screenFrame.minX + 16, min(regionAppKit.midX - size.width / 2, screenFrame.maxX - size.width - 16))
@@ -380,9 +479,12 @@ final class RecordingSessionController {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
-        panel.isMovableByWindowBackground = true
-        panel.contentView = host
+        // Keep false so clicks on Pause/Stop/Discard NSButtons are NEVER swallowed as window drags!
+        panel.isMovableByWindowBackground = false
+        panel.contentView = floatingView
         panel.orderFrontRegardless()
+
+        hudView = floatingView
         hudPanel = panel
     }
 
@@ -392,8 +494,9 @@ final class RecordingSessionController {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard let self, !Task.isCancelled else { return }
-                if !self.hudState.isPaused {
-                    self.hudState.elapsedSeconds += 1
+                if !self.isPaused {
+                    self.elapsedSeconds += 1
+                    self.hudView?.update(elapsedSeconds: self.elapsedSeconds, isPaused: false)
                 }
             }
         }
@@ -406,12 +509,14 @@ final class RecordingSessionController {
         switch sessionManager.state {
         case .recording:
             engine.setPaused(true)
-            hudState.isPaused = true
+            isPaused = true
+            hudView?.update(elapsedSeconds: elapsedSeconds, isPaused: true)
             borderView?.isPaused = true
             sessionManager.transition(to: .recordingPaused)
         case .recordingPaused:
             engine.setPaused(false)
-            hudState.isPaused = false
+            isPaused = false
+            hudView?.update(elapsedSeconds: elapsedSeconds, isPaused: false)
             borderView?.isPaused = false
             sessionManager.transition(to: .recording)
         default:
@@ -544,6 +649,10 @@ final class RecordingSessionController {
     }
 
     private func teardownSelectionOverlays() {
+        if let monitor = selectionEscMonitor {
+            NSEvent.removeMonitor(monitor)
+            selectionEscMonitor = nil
+        }
         for entry in selectionPanels {
             entry.view.teardown()
             entry.panel.contentView = nil
@@ -576,6 +685,7 @@ final class RecordingSessionController {
         hudPanel?.contentView = nil
         hudPanel?.close()
         hudPanel = nil
+        hudView = nil
     }
 
     private func finishAll() {

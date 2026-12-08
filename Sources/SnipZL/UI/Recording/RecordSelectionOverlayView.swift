@@ -2,7 +2,6 @@ import AppKit
 import AVFoundation
 import Carbon
 import SnipZLCore
-import SwiftUI
 
 /// Live (non-frozen) translucent panel for selecting a screen recording region, window, or full display.
 @MainActor
@@ -20,6 +19,9 @@ final class RecordSelectionOverlayPanel: NSPanel {
         self.hasShadow = false
         self.backgroundColor = .clear
         self.acceptsMouseMovedEvents = true
+        self.ignoresMouseEvents = false
+        self.hidesOnDeactivate = false
+        self.isMovable = false
         self.isReleasedWhenClosed = false
         self.setFrame(screen.frame, display: false)
     }
@@ -32,115 +34,208 @@ final class RecordSelectionOverlayPanel: NSPanel {
     }
 }
 
-/// Interactive recording preparation bar mounted right below the selected recording area.
-private struct RecordingPrepBarView: View {
-    @ObservedObject var settings: AppSettings
-    let microphones: [AVCaptureDevice]
-    let dimensionText: String
-    let onSelectFullScreen: () -> Void
-    let onStartRecording: () -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        HStack(spacing: 10) {
-            Text(dimensionText)
-                .font(.caption.monospacedDigit().weight(.medium))
-                .foregroundStyle(.white.opacity(0.9))
-
-            Divider().frame(height: 18)
-
-            // System / Media audio toggle (zero virtual audio driver)
-            Toggle(isOn: $settings.recordingAudio.captureSystemAudio) {
-                Label("媒体声音", systemImage: settings.recordingAudio.captureSystemAudio ? "speaker.wave.2.fill" : "speaker.slash")
-                    .font(.caption)
-            }
-            .toggleStyle(.button)
-            .controlSize(.small)
-
-            // Microphone toggle (on-demand permission request)
-            Toggle(isOn: Binding(
-                get: { settings.recordingAudio.captureMicrophone },
-                set: { enabled in
-                    if enabled {
-                        Task { @MainActor in
-                            let status = PermissionManager.microphoneStatus()
-                            if status == .notDetermined {
-                                let granted = await PermissionManager.requestMicrophoneAccess()
-                                settings.recordingAudio.captureMicrophone = granted
-                            } else if status == .authorized {
-                                settings.recordingAudio.captureMicrophone = true
-                            } else {
-                                settings.recordingAudio.captureMicrophone = false
-                                if let url = SystemPermissionKind.microphone.systemSettingsURL {
-                                    NSWorkspace.shared.open(url)
-                                }
-                            }
-                        }
-                    } else {
-                        settings.recordingAudio.captureMicrophone = false
-                    }
-                }
-            )) {
-                Label("麦克风", systemImage: settings.recordingAudio.captureMicrophone ? "mic.fill" : "mic.slash")
-                    .font(.caption)
-            }
-            .toggleStyle(.button)
-            .controlSize(.small)
-
-            if settings.recordingAudio.captureMicrophone, !microphones.isEmpty {
-                Picker("", selection: Binding(
-                    get: { settings.recordingAudio.microphoneDeviceID ?? "" },
-                    set: { settings.recordingAudio.microphoneDeviceID = $0.isEmpty ? nil : $0 }
-                )) {
-                    Text("默认麦").tag("")
-                    ForEach(microphones, id: \.uniqueID) { dev in
-                        Text(dev.localizedName).tag(dev.uniqueID)
-                    }
-                }
-                .labelsHidden()
-                .frame(maxWidth: 110)
-                .controlSize(.small)
-            }
-
-            Divider().frame(height: 18)
-
-            Picker("", selection: $settings.recordingFrameRate) {
-                ForEach(RecordingFrameRate.allCases) { fps in
-                    Text(fps.displayName).tag(fps)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 72)
-            .controlSize(.small)
-
-            Button("全屏") {
-                onSelectFullScreen()
-            }
-            .controlSize(.small)
-
-            Button("取消") {
-                onCancel()
-            }
-            .controlSize(.small)
-
-            Button {
-                onStartRecording()
-            } label: {
-                Label("开始录制", systemImage: "record.circle.fill")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.red)
-            .controlSize(.small)
-        }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
-        .environment(\.colorScheme, .dark)
+/// Pure AppKit recording preparation toolbar (zero SwiftUI hosting click/flip quirks).
+@MainActor
+private final class RecordingPrepToolbarView: NSView {
+    struct Callbacks {
+        let onToggleSystemAudio: () -> Void
+        let onToggleMicrophone: () -> Void
+        let onSelectMicrophoneID: (String?) -> Void
+        let onSelectFrameRate: (RecordingFrameRate) -> Void
+        let onSelectFullScreen: () -> Void
+        let onCancel: () -> Void
+        let onStartRecording: () -> Void
     }
+
+    private let callbacks: Callbacks
+    private let microphones: [AVCaptureDevice]
+    private let glass = NSVisualEffectView()
+
+    private let dimLabel = NSTextField(labelWithString: "")
+    private let sysAudioBtn = NSButton()
+    private let micBtn = NSButton()
+    private let micPopup = NSPopUpButton()
+    private let fpsPopup = NSPopUpButton()
+    private let fullScreenBtn = NSButton()
+    private let cancelBtn = NSButton()
+    private let startBtn = NSButton()
+
+    override var isFlipped: Bool { true }
+
+    init(microphones: [AVCaptureDevice], callbacks: Callbacks) {
+        self.microphones = microphones
+        self.callbacks = callbacks
+        super.init(frame: .zero)
+        wantsLayer = true
+        buildUI()
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func buildUI() {
+        glass.material = .hudWindow
+        glass.blendingMode = .withinWindow
+        glass.state = .active
+        glass.appearance = NSAppearance(named: .darkAqua)
+        glass.wantsLayer = true
+        glass.layer?.cornerRadius = 10
+        glass.layer?.masksToBounds = true
+        glass.layer?.borderColor = NSColor(white: 1, alpha: 0.18).cgColor
+        glass.layer?.borderWidth = 0.8
+        addSubview(glass)
+
+        dimLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        dimLabel.textColor = NSColor(white: 0.94, alpha: 1)
+
+        configureToggleButton(sysAudioBtn, action: #selector(handleSysAudio))
+        configureToggleButton(micBtn, action: #selector(handleMic))
+
+        micPopup.controlSize = .small
+        micPopup.font = .systemFont(ofSize: 11.5)
+        micPopup.addItem(withTitle: "默认麦克风")
+        micPopup.lastItem?.representedObject = ""
+        for dev in microphones {
+            micPopup.addItem(withTitle: dev.localizedName)
+            micPopup.lastItem?.representedObject = dev.uniqueID
+        }
+        micPopup.target = self
+        micPopup.action = #selector(handleMicChanged)
+        micPopup.translatesAutoresizingMaskIntoConstraints = false
+        micPopup.widthAnchor.constraint(lessThanOrEqualToConstant: 120).isActive = true
+
+        fpsPopup.controlSize = .small
+        fpsPopup.font = .systemFont(ofSize: 11.5)
+        for fps in RecordingFrameRate.allCases {
+            fpsPopup.addItem(withTitle: fps.displayName)
+            fpsPopup.lastItem?.representedObject = fps.rawValue
+        }
+        fpsPopup.target = self
+        fpsPopup.action = #selector(handleFPSChanged)
+
+        configureActionButton(fullScreenBtn, title: "全屏", bgColor: NSColor(white: 1, alpha: 0.12), action: #selector(handleFullScreen))
+        configureActionButton(cancelBtn, title: "取消", bgColor: NSColor(white: 1, alpha: 0.12), action: #selector(handleCancel))
+        configureActionButton(startBtn, title: "● 开始录制", bgColor: NSColor.systemRed, action: #selector(handleStart))
+        startBtn.font = .systemFont(ofSize: 12, weight: .semibold)
+
+        let stack = NSStackView(views: [
+            dimLabel,
+            makeDivider(),
+            sysAudioBtn,
+            micBtn,
+            micPopup,
+            makeDivider(),
+            fpsPopup,
+            fullScreenBtn,
+            cancelBtn,
+            startBtn
+        ])
+        stack.orientation = .horizontal
+        stack.alignment = .centerY
+        stack.spacing = 6
+        stack.edgeInsets = NSEdgeInsets(top: 7, left: 10, bottom: 7, right: 10)
+
+        glass.addSubview(stack)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: glass.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: glass.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: glass.topAnchor),
+            stack.bottomAnchor.constraint(equalTo: glass.bottomAnchor)
+        ])
+    }
+
+    func update(dimensionText: String, settings: AppSettings) {
+        dimLabel.stringValue = dimensionText
+
+        let sysOn = settings.recordingAudio.captureSystemAudio
+        sysAudioBtn.title = sysOn ? " 媒体声" : " 静音"
+        sysAudioBtn.image = NSImage(systemSymbolName: sysOn ? "speaker.wave.2.fill" : "speaker.slash", accessibilityDescription: nil)
+        sysAudioBtn.layer?.backgroundColor = (sysOn ? NSColor.controlAccentColor : NSColor(white: 1, alpha: 0.10)).cgColor
+
+        let micOn = settings.recordingAudio.captureMicrophone
+        micBtn.title = micOn ? " 麦克风" : " 无麦"
+        micBtn.image = NSImage(systemSymbolName: micOn ? "mic.fill" : "mic.slash", accessibilityDescription: nil)
+        micBtn.layer?.backgroundColor = (micOn ? NSColor.controlAccentColor : NSColor(white: 1, alpha: 0.10)).cgColor
+
+        micPopup.isHidden = !(micOn && !microphones.isEmpty)
+        let selectedMicID = settings.recordingAudio.microphoneDeviceID ?? ""
+        if let idx = micPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == selectedMicID }) {
+            micPopup.selectItem(at: idx)
+        }
+
+        if let idx = fpsPopup.itemArray.firstIndex(where: { ($0.representedObject as? Int) == settings.recordingFrameRate.rawValue }) {
+            fpsPopup.selectItem(at: idx)
+        }
+
+        glass.layoutSubtreeIfNeeded()
+        let size = glass.subviews.first?.fittingSize ?? CGSize(width: 520, height: 38)
+        glass.frame = NSRect(origin: .zero, size: size)
+        frame.size = size
+    }
+
+    private func configureToggleButton(_ btn: NSButton, action: Selector) {
+        btn.isBordered = false
+        btn.imagePosition = .imageLeading
+        btn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        btn.contentTintColor = .white
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 6
+        btn.target = self
+        btn.action = action
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        btn.widthAnchor.constraint(greaterThanOrEqualToConstant: 72).isActive = true
+    }
+
+    private func configureActionButton(_ btn: NSButton, title: String, bgColor: NSColor, action: Selector) {
+        btn.title = title
+        btn.isBordered = false
+        btn.font = .systemFont(ofSize: 11.5, weight: .medium)
+        btn.contentTintColor = .white
+        btn.wantsLayer = true
+        btn.layer?.cornerRadius = 6
+        btn.layer?.backgroundColor = bgColor.cgColor
+        btn.target = self
+        btn.action = action
+        btn.translatesAutoresizingMaskIntoConstraints = false
+        btn.heightAnchor.constraint(equalToConstant: 26).isActive = true
+        btn.widthAnchor.constraint(greaterThanOrEqualToConstant: title.count > 3 ? 82 : 44).isActive = true
+    }
+
+    private func makeDivider() -> NSView {
+        let div = NSView()
+        div.wantsLayer = true
+        div.layer?.backgroundColor = NSColor(white: 1, alpha: 0.20).cgColor
+        div.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            div.widthAnchor.constraint(equalToConstant: 1),
+            div.heightAnchor.constraint(equalToConstant: 18)
+        ])
+        return div
+    }
+
+    @objc private func handleSysAudio() { callbacks.onToggleSystemAudio() }
+    @objc private func handleMic() { callbacks.onToggleMicrophone() }
+    @objc private func handleMicChanged() {
+        let id = micPopup.selectedItem?.representedObject as? String
+        callbacks.onSelectMicrophoneID((id?.isEmpty ?? true) ? nil : id)
+    }
+    @objc private func handleFPSChanged() {
+        if let raw = fpsPopup.selectedItem?.representedObject as? Int,
+           let fps = RecordingFrameRate(rawValue: raw) {
+            callbacks.onSelectFrameRate(fps)
+        }
+    }
+    @objc private func handleFullScreen() { callbacks.onSelectFullScreen() }
+    @objc private func handleCancel() { callbacks.onCancel() }
+    @objc private func handleStart() { callbacks.onStartRecording() }
 }
 
 /// Live translucent recording region/window selection canvas (top-left flipped coordinates).
+/// Crucially paints a 1% alpha hit-capture wash over the cutout so macOS NEVER passes clicks through to apps behind it!
 @MainActor
 final class RecordSelectionOverlayView: NSView {
     struct SelectionResult {
@@ -176,7 +271,7 @@ final class RecordSelectionOverlayView: NSView {
     private var hoveredWindow: WindowCandidate?
     private var isMouseInside = false
     private var dragMode: DragMode = .none
-    private var prepBarHost: NSHostingView<RecordingPrepBarView>?
+    private var prepToolbar: RecordingPrepToolbarView!
     private var trackingArea: NSTrackingArea?
 
     override var isFlipped: Bool { true }
@@ -202,11 +297,74 @@ final class RecordSelectionOverlayView: NSView {
         self.onCancel = onCancel
         super.init(frame: CGRect(origin: .zero, size: screen.frame.size))
         wantsLayer = true
+        setupPrepToolbar()
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    private func setupPrepToolbar() {
+        prepToolbar = RecordingPrepToolbarView(
+            microphones: microphones,
+            callbacks: RecordingPrepToolbarView.Callbacks(
+                onToggleSystemAudio: { [weak self] in
+                    guard let self else { return }
+                    self.settings.recordingAudio.captureSystemAudio.toggle()
+                    self.refreshPrepBar()
+                },
+                onToggleMicrophone: { [weak self] in
+                    self?.toggleMicrophoneWithPermissionCheck()
+                },
+                onSelectMicrophoneID: { [weak self] id in
+                    self?.settings.recordingAudio.microphoneDeviceID = id
+                },
+                onSelectFrameRate: { [weak self] fps in
+                    self?.settings.recordingFrameRate = fps
+                },
+                onSelectFullScreen: { [weak self] in
+                    guard let self else { return }
+                    self.selectedWindowID = nil
+                    self.selectionRect = self.bounds
+                    self.refreshPrepBar()
+                    self.needsDisplay = true
+                },
+                onCancel: { [weak self] in
+                    self?.onCancel()
+                },
+                onStartRecording: { [weak self] in
+                    self?.confirmStartRecording()
+                }
+            )
+        )
+        prepToolbar.isHidden = true
+        addSubview(prepToolbar)
+    }
+
+    private func toggleMicrophoneWithPermissionCheck() {
+        if settings.recordingAudio.captureMicrophone {
+            settings.recordingAudio.captureMicrophone = false
+            refreshPrepBar()
+            return
+        }
+
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let status = PermissionManager.microphoneStatus()
+            if status == .authorized {
+                self.settings.recordingAudio.captureMicrophone = true
+            } else if status == .notDetermined {
+                let granted = await PermissionManager.requestMicrophoneAccess()
+                self.settings.recordingAudio.captureMicrophone = granted
+            } else {
+                self.settings.recordingAudio.captureMicrophone = false
+                if let url = SystemPermissionKind.microphone.systemSettingsURL {
+                    NSWorkspace.shared.open(url)
+                }
+            }
+            self.refreshPrepBar()
+        }
     }
 
     override func updateTrackingAreas() {
@@ -227,20 +385,19 @@ final class RecordSelectionOverlayView: NSView {
         let pt = convert(window.convertPoint(fromScreen: NSEvent.mouseLocation), from: nil)
         isMouseInside = true
         hoveredWindow = localWindows.first(where: { $0.frame.contains(pt) })
+        NSCursor.crosshair.set()
         needsDisplay = true
     }
 
     func clearSelection() {
         selectionRect = nil
         selectedWindowID = nil
-        prepBarHost?.removeFromSuperview()
-        prepBarHost = nil
+        prepToolbar.isHidden = true
         needsDisplay = true
     }
 
     func teardown() {
-        prepBarHost?.removeFromSuperview()
-        prepBarHost = nil
+        prepToolbar.isHidden = true
         if let existing = trackingArea {
             removeTrackingArea(existing)
             trackingArea = nil
@@ -253,10 +410,15 @@ final class RecordSelectionOverlayView: NSView {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
         ctx.clear(bounds)
 
+        // CRITICAL: Paint near-invisible 1% alpha across the entire overlay so WindowServer NEVER makes
+        // the live cutout click-through! Every mouseDown/mouseDragged anywhere on screen is captured reliably.
+        ctx.setFillColor(NSColor(white: 0, alpha: 0.01).cgColor)
+        ctx.fill(bounds)
+
         let cutout = selectionRect ?? (isMouseInside ? (hoveredWindow?.frame ?? bounds) : nil)
 
         ctx.saveGState()
-        ctx.setFillColor(NSColor(white: 0, alpha: 0.34).cgColor)
+        ctx.setFillColor(NSColor(white: 0, alpha: 0.36).cgColor)
         let maskPath = CGMutablePath()
         maskPath.addRect(bounds)
         if let cutout {
@@ -287,14 +449,14 @@ final class RecordSelectionOverlayView: NSView {
             ctx.restoreGState()
         } else if isMouseInside, let hover = cutout {
             ctx.saveGState()
-            ctx.setStrokeColor(NSColor.systemRed.withAlphaComponent(0.85).cgColor)
+            ctx.setStrokeColor(NSColor.systemRed.withAlphaComponent(0.90).cgColor)
             ctx.setLineWidth(2.5)
             ctx.stroke(hover.insetBy(dx: 1.25, dy: 1.25))
             ctx.restoreGState()
 
             let tip = hoveredWindow != nil
-                ? "录屏 · \(hoveredWindow!.ownerName) (\(Int(hover.width))×\(Int(hover.height))) — 单击录窗口 / 拖拽框选"
-                : "录屏 · 全屏 (\(Int(hover.width))×\(Int(hover.height))) — 单击录全屏 / 拖拽框选"
+                ? "录屏 · \(hoveredWindow!.ownerName) (\(Int(hover.width))×\(Int(hover.height))) — 按住拖拽自由框选 / 单击选中窗口 / Esc 取消"
+                : "录屏 · 全屏 (\(Int(hover.width))×\(Int(hover.height))) — 按住拖拽自由框选 / 单击选中全屏 / Esc 取消"
             drawTipPill(tip, anchor: hover, in: ctx)
         }
     }
@@ -306,7 +468,7 @@ final class RecordSelectionOverlayView: NSView {
         ]
         let attr = NSAttributedString(string: text, attributes: attrs)
         let sz = attr.size()
-        let w = sz.width + 16
+        let w = sz.width + 18
         let h = sz.height + 8
         let x = max(8, min(anchor.minX, bounds.width - w - 8))
         var y = anchor.minY - h - 8
@@ -314,64 +476,35 @@ final class RecordSelectionOverlayView: NSView {
 
         let rect = CGRect(x: x, y: y, width: w, height: h)
         ctx.saveGState()
-        ctx.setFillColor(NSColor(white: 0.08, alpha: 0.85).cgColor)
+        ctx.setFillColor(NSColor(white: 0.08, alpha: 0.88).cgColor)
         ctx.addPath(CGPath(roundedRect: rect, cornerWidth: 6, cornerHeight: 6, transform: nil))
         ctx.fillPath()
         ctx.restoreGState()
-        attr.draw(at: CGPoint(x: rect.minX + 8, y: rect.minY + 4))
+        attr.draw(at: CGPoint(x: rect.minX + 9, y: rect.minY + 4))
     }
 
     private func refreshPrepBar() {
         guard let sel = selectionRect else {
-            prepBarHost?.removeFromSuperview()
-            prepBarHost = nil
+            prepToolbar.isHidden = true
             return
         }
 
-        let pxW = Int((sel.width * screen.backingScaleFactor).rounded()) & ~1
-        let pxH = Int((sel.height * screen.backingScaleFactor).rounded()) & ~1
-        let dimText = "\(max(2, pxW)) × \(max(2, pxH)) px"
+        let pxW = max(2, Int((sel.width * screen.backingScaleFactor).rounded()) & ~1)
+        let pxH = max(2, Int((sel.height * screen.backingScaleFactor).rounded()) & ~1)
+        prepToolbar.update(dimensionText: "\(pxW) × \(pxH) px", settings: settings)
 
-        let view = RecordingPrepBarView(
-            settings: settings,
-            microphones: microphones,
-            dimensionText: dimText,
-            onSelectFullScreen: { [weak self] in
-                guard let self else { return }
-                self.selectedWindowID = nil
-                self.selectionRect = self.bounds
-                self.refreshPrepBar()
-                self.needsDisplay = true
-            },
-            onStartRecording: { [weak self] in
-                self?.confirmStartRecording()
-            },
-            onCancel: { [weak self] in
-                self?.onCancel()
-            }
-        )
+        let size = prepToolbar.frame.size
+        let margin: CGFloat = 12
+        var x = sel.midX - size.width / 2
+        x = max(margin, min(x, bounds.width - size.width - margin))
 
-        if let host = prepBarHost {
-            host.rootView = view
-        } else {
-            let host = NSHostingView(rootView: view)
-            addSubview(host)
-            prepBarHost = host
+        var y = sel.maxY + 10
+        if y + size.height + margin > bounds.height {
+            let above = sel.minY - size.height - 10
+            y = above >= margin ? above : (bounds.height - size.height - 20)
         }
-
-        if let host = prepBarHost {
-            let size = host.fittingSize
-            let margin: CGFloat = 12
-            var x = sel.midX - size.width / 2
-            x = max(margin, min(x, bounds.width - size.width - margin))
-
-            var y = sel.maxY + 10
-            if y + size.height + margin > bounds.height {
-                let above = sel.minY - size.height - 10
-                y = above >= margin ? above : (bounds.height - size.height - 20)
-            }
-            host.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
-        }
+        prepToolbar.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+        prepToolbar.isHidden = false
     }
 
     private func confirmStartRecording() {
@@ -404,6 +537,7 @@ final class RecordSelectionOverlayView: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         if selectionRect == nil {
             hoveredWindow = localWindows.first(where: { $0.frame.contains(pt) })
+            NSCursor.crosshair.set()
             needsDisplay = true
         }
     }
@@ -424,21 +558,21 @@ final class RecordSelectionOverlayView: NSView {
             NSCursor.crosshair.set()
             needsDisplay = true
         } else if let sel = selectionRect {
-            if let host = prepBarHost, host.frame.contains(pt) {
+            if !prepToolbar.isHidden, prepToolbar.frame.contains(pt) {
                 NSCursor.arrow.set()
             } else if hitTestHandle(at: pt, in: sel) != nil {
                 NSCursor.crosshair.set()
             } else if sel.contains(pt) {
                 NSCursor.openHand.set()
             } else {
-                NSCursor.arrow.set()
+                NSCursor.crosshair.set()
             }
         }
     }
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if let host = prepBarHost, host.frame.contains(pt) {
+        if !prepToolbar.isHidden, prepToolbar.frame.contains(pt) {
             return
         }
 
@@ -450,17 +584,25 @@ final class RecordSelectionOverlayView: NSView {
 
         if let handle = hitTestHandle(at: pt, in: sel) {
             selectedWindowID = nil
-            prepBarHost?.isHidden = true
+            prepToolbar.isHidden = true
             dragMode = .resizing(handle: handle, initialRect: sel)
             return
         }
 
         if sel.contains(pt) {
             selectedWindowID = nil
-            prepBarHost?.isHidden = true
+            prepToolbar.isHidden = true
             dragMode = .moving(start: pt, initialRect: sel)
             return
         }
+
+        // Clicking & dragging outside an existing selection starts a fresh freehand recording region!
+        onActivateDisplay(displayID)
+        selectedWindowID = nil
+        selectionRect = nil
+        prepToolbar.isHidden = true
+        dragMode = .drawing(start: pt)
+        needsDisplay = true
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -497,7 +639,6 @@ final class RecordSelectionOverlayView: NSView {
     override func mouseUp(with event: NSEvent) {
         defer {
             dragMode = .none
-            prepBarHost?.isHidden = false
             refreshPrepBar()
             needsDisplay = true
         }
@@ -512,11 +653,19 @@ final class RecordSelectionOverlayView: NSView {
                 selectionRect = bounds
             }
         case .drawing:
-            if let sel = selectionRect, sel.width < 16 || sel.height < 16 {
+            if let sel = selectionRect, sel.width < 24 || sel.height < 24 {
                 selectionRect = nil
             }
         default:
             break
+        }
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if selectionRect != nil {
+            clearSelection()
+        } else {
+            onCancel()
         }
     }
 

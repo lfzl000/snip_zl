@@ -15,6 +15,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         let openExtensions: () -> Void
         let openSettings: () -> Void
         let openPermissions: () -> Void
+        let cancelCurrentSession: () -> Void
         let toggleLaunchAtLogin: () -> Void
         let quitApp: () -> Void
     }
@@ -80,6 +81,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+
+        if sessionManager.state != .idle && sessionManager.state != .settingsOpen {
+            let label = (sessionManager.state == .recording || sessionManager.state == .recordingPaused)
+                ? "停止当前录屏（\(sessionManager.state.displayName)）"
+                : "取消当前操作（\(sessionManager.state.displayName)）"
+            addMenuItem(
+                title: label,
+                action: (sessionManager.state == .recording || sessionManager.state == .recordingPaused)
+                    ? #selector(handleToggleRecording)
+                    : #selector(handleCancelCurrentSession)
+            )
+            menu.addItem(.separator())
+        }
 
         addMenuItem(
             title: "区域 / 窗口截图",
@@ -174,6 +188,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func handleOpenExtensions() { actions.openExtensions() }
     @objc private func handleOpenSettings() { actions.openSettings() }
     @objc private func handleOpenPermissions() { actions.openPermissions() }
+    @objc private func handleCancelCurrentSession() { actions.cancelCurrentSession() }
     @objc private func handleToggleLaunchAtLogin() { actions.toggleLaunchAtLogin() }
     @objc private func handleQuit() { actions.quitApp() }
 }

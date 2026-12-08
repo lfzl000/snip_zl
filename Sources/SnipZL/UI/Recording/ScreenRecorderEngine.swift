@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreMedia
+import CoreVideo
 import Foundation
 import ScreenCaptureKit
 import SnipZLCore
@@ -8,6 +9,7 @@ enum ScreenRecorderError: LocalizedError {
     case insufficientDiskSpace(availableMB: Int)
     case targetNotFound
     case writerSetupFailed(String)
+    case writerFailed(String)
 
     var errorDescription: String? {
         switch self {
@@ -17,12 +19,14 @@ enum ScreenRecorderError: LocalizedError {
             return "找不到选定的录屏目标（显示器或窗口已关闭）。"
         case .writerSetupFailed(let detail):
             return "初始化视频编码器失败：\(detail)"
+        case .writerFailed(let detail):
+            return "录屏写入失败：\(detail)"
         }
     }
 }
 
 /// Hardware-accelerated, streaming ScreenCaptureKit + AVAssetWriter recorder (zero virtual audio drivers).
-/// Runs encoding strictly on a dedicated serial queue to keep memory flat (≤ 90 MB) over long recordings.
+/// Uses `AVAssetWriterInputPixelBufferAdaptor` and guarded state transitions so stopping NEVER deadlocks or crashes.
 final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
     private let config: RecordingConfig
     private let outputURL: URL
@@ -35,14 +39,19 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var stream: SCStream?
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
+    private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
 
     private var hasStartedSession = false
+    private var sessionStartPTS: CMTime = .invalid
+    private var lastAppendedVideoPTS: CMTime = .invalid
+    private var lastRawVideoPTS: CMTime = .invalid
+    private var lastPixelBuffer: CVPixelBuffer?
     private var isPaused = false
     private var pauseStartTime: CMTime?
     private var totalPausedDuration: CMTime = .zero
-    private var lastVideoPTS: CMTime = .invalid
     private var isFinishing = false
+    private var didReportWriterFailure = false
 
     var onUnexpectedError: (@Sendable (Error) -> Void)?
 
@@ -102,6 +111,7 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         streamConfig.queueDepth = 5
         streamConfig.showsCursor = config.showsCursor
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
+        streamConfig.scalesToFit = true
 
         if let src = sourceRectLocalFlipped {
             streamConfig.sourceRect = src
@@ -135,13 +145,12 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
             guard let self, self.isPaused != paused else { return }
             self.isPaused = paused
             if paused {
-                self.pauseStartTime = self.lastVideoPTS.isValid ? self.lastVideoPTS : nil
-            } else {
-                // Resume offset will be computed cleanly upon the very next video frame
+                self.pauseStartTime = self.lastRawVideoPTS.isValid ? self.lastRawVideoPTS : nil
             }
         }
     }
 
+    /// Safely stops capture and finalizes the MP4 file, guaranteed to ALWAYS resume and never deadlock.
     func stop() async -> URL? {
         let activeStream = stream
         stream = nil
@@ -150,28 +159,78 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
             try? await activeStream.stopCapture()
         }
 
+        final class OnceContinuationGate: @unchecked Sendable {
+            private let lock = NSLock()
+            private var continuation: CheckedContinuation<URL?, Never>?
+
+            init(_ continuation: CheckedContinuation<URL?, Never>) {
+                self.continuation = continuation
+            }
+
+            func resumeOnce(_ result: URL?) {
+                lock.lock()
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume(returning: result)
+            }
+        }
+
         return await withCheckedContinuation { continuation in
+            let gate = OnceContinuationGate(continuation)
+
+            // Safety timeout guarantees caller NEVER hangs forever even if AVAssetWriter stalls
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 6.0) {
+                gate.resumeOnce(nil)
+            }
+
             mediaQueue.async { [weak self] in
                 guard let self else {
-                    continuation.resume(returning: nil)
+                    gate.resumeOnce(nil)
                     return
                 }
                 self.isFinishing = true
-                self.videoInput?.markAsFinished()
-                self.audioInput?.markAsFinished()
 
-                guard let writer = self.assetWriter, self.hasStartedSession else {
+                guard let writer = self.assetWriter else {
                     self.releaseWriterResources()
-                    continuation.resume(returning: nil)
+                    gate.resumeOnce(nil)
                     return
                 }
+
+                // NEVER call markAsFinished() or finishWriting() unless writer is actively .writing AND session started!
+                guard writer.status == .writing, self.hasStartedSession else {
+                    writer.cancelWriting()
+                    self.releaseWriterResources()
+                    try? FileManager.default.removeItem(at: self.outputURL)
+                    gate.resumeOnce(nil)
+                    return
+                }
+
+                // Append a final hold frame at current host time so recording a still screen always has full duration!
+                if let lastPB = self.lastPixelBuffer,
+                   let vInput = self.videoInput,
+                   let adaptor = self.pixelBufferAdaptor,
+                   vInput.isReadyForMoreMediaData,
+                   self.lastAppendedVideoPTS.isValid {
+                    let hostNow = CMClockGetTime(CMClockGetHostTimeClock())
+                    let endPTS = CMTimeSubtract(hostNow, self.totalPausedDuration)
+                    if CMTimeCompare(endPTS, self.lastAppendedVideoPTS) > 0 {
+                        _ = adaptor.append(lastPB, withPresentationTime: endPTS)
+                    }
+                }
+
+                self.videoInput?.markAsFinished()
+                self.audioInput?.markAsFinished()
 
                 let finishedURL = self.outputURL
                 nonisolated(unsafe) let finishingWriter = writer
                 finishingWriter.finishWriting { [weak self] in
                     let ok = (finishingWriter.status == .completed)
                     self?.releaseWriterResources()
-                    continuation.resume(returning: ok ? finishedURL : nil)
+                    if !ok {
+                        try? FileManager.default.removeItem(at: finishedURL)
+                    }
+                    gate.resumeOnce(ok ? finishedURL : nil)
                 }
             }
         }
@@ -190,7 +249,9 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
                     return
                 }
                 self.isFinishing = true
-                self.assetWriter?.cancelWriting()
+                if self.assetWriter?.status == .writing {
+                    self.assetWriter?.cancelWriting()
+                }
                 self.releaseWriterResources()
                 try? FileManager.default.removeItem(at: self.outputURL)
                 continuation.resume()
@@ -204,7 +265,6 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
         // Fragmented MP4 every 10s guarantees crash safety even if interrupted unexpectedly
         writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
-        writer.shouldOptimizeForNetworkUse = true
 
         let codecType: AVVideoCodecType = (config.codec == .hevc) ? .hevc : .h264
         let pixels = Double(pixelSize.width * pixelSize.height)
@@ -225,8 +285,19 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         guard writer.canAdd(vInput) else {
             throw ScreenRecorderError.writerSetupFailed("无法添加视频轨道")
         }
+
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(
+            assetWriterInput: vInput,
+            sourcePixelBufferAttributes: [
+                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+                kCVPixelBufferWidthKey as String: Int(pixelSize.width),
+                kCVPixelBufferHeightKey as String: Int(pixelSize.height)
+            ]
+        )
+
         writer.add(vInput)
         videoInput = vInput
+        pixelBufferAdaptor = adaptor
 
         if config.audio.captureSystemAudio || config.audio.captureMicrophone {
             let audioSettings: [String: Any] = [
@@ -251,6 +322,8 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     private func releaseWriterResources() {
         audioMixer.reset()
+        lastPixelBuffer = nil
+        pixelBufferAdaptor = nil
         videoInput = nil
         audioInput = nil
         assetWriter = nil
@@ -271,9 +344,20 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     // MARK: - SCStreamOutput
 
     func stream(_ stream: SCStream, didOutputSampleBuffer sampleBuffer: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard !isFinishing, sampleBuffer.isValid, let writer = assetWriter, writer.status == .writing else {
+        guard !isFinishing, sampleBuffer.isValid, let writer = assetWriter else {
             return
         }
+
+        if writer.status == .failed {
+            if !didReportWriterFailure {
+                didReportWriterFailure = true
+                let msg = writer.error?.localizedDescription ?? "未知编码写入错误"
+                onUnexpectedError?(ScreenRecorderError.writerFailed(msg))
+            }
+            return
+        }
+
+        guard writer.status == .writing else { return }
 
         if type == .screen {
             handleVideoSample(sampleBuffer, writer: writer)
@@ -283,12 +367,15 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     private func handleVideoSample(_ sampleBuffer: CMSampleBuffer, writer: AVAssetWriter) {
-        // Skip idle/empty screen status frames (macOS ScreenCaptureKit sends status-only frames without image buffers)
-        guard let attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[SCStreamFrameInfo: Any]],
-              let statusRaw = attachments.first?[.status] as? Int,
-              let frameStatus = SCFrameStatus(rawValue: statusRaw),
-              frameStatus == .complete,
-              CMSampleBufferGetImageBuffer(sampleBuffer) != nil else {
+        guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else {
+            return
+        }
+
+        // Skip explicitly non-complete status frames when status metadata is present
+        if let rawAttachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, createIfNecessary: false) as? [[CFString: Any]],
+           let statusNum = rawAttachments.first?[SCStreamFrameInfo.status.rawValue as CFString] as? Int,
+           let status = SCFrameStatus(rawValue: statusNum),
+           status != .complete && status != .started {
             return
         }
 
@@ -311,19 +398,26 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         }
 
         let adjustedPTS = CMTimeSubtract(rawPTS, totalPausedDuration)
-        lastVideoPTS = rawPTS
+        lastRawVideoPTS = rawPTS
+
+        // Enforce strictly increasing video PTS
+        if lastAppendedVideoPTS.isValid, CMTimeCompare(adjustedPTS, lastAppendedVideoPTS) <= 0 {
+            return
+        }
 
         if !hasStartedSession {
             writer.startSession(atSourceTime: adjustedPTS)
+            sessionStartPTS = adjustedPTS
             hasStartedSession = true
         }
 
-        guard let videoInput, videoInput.isReadyForMoreMediaData else { return }
+        guard let videoInput, videoInput.isReadyForMoreMediaData, let adaptor = pixelBufferAdaptor else {
+            return
+        }
 
-        if totalPausedDuration == .zero {
-            videoInput.append(sampleBuffer)
-        } else if let shifted = shiftSampleTiming(sampleBuffer, by: CMTimeMultiply(totalPausedDuration, multiplier: -1)) {
-            videoInput.append(shifted)
+        if adaptor.append(pixelBuffer, withPresentationTime: adjustedPTS) {
+            lastAppendedVideoPTS = adjustedPTS
+            lastPixelBuffer = pixelBuffer
         }
     }
 
@@ -333,7 +427,14 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         }
 
         let rawPTS = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard rawPTS.isValid else { return }
         let adjustedPTS = CMTimeSubtract(rawPTS, totalPausedDuration)
+
+        // Never feed audio earlier than the AVAssetWriter session start timestamp
+        if sessionStartPTS.isValid, CMTimeCompare(adjustedPTS, sessionStartPTS) < 0 {
+            return
+        }
+
         let bothEnabled = config.audio.captureSystemAudio && config.audio.captureMicrophone
 
         if let mixed = audioMixer.ingest(
@@ -344,39 +445,6 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         ) {
             audioInput.append(mixed)
         }
-    }
-
-    private func shiftSampleTiming(_ sampleBuffer: CMSampleBuffer, by offset: CMTime) -> CMSampleBuffer? {
-        var count: CMItemCount = 0
-        CMSampleBufferGetSampleTimingInfoArray(sampleBuffer, entryCount: 0, arrayToFill: nil, entriesNeededOut: &count)
-        guard count > 0 else { return nil }
-
-        var timingInfo = [CMSampleTimingInfo](repeating: .invalid, count: Int(count))
-        CMSampleBufferGetSampleTimingInfoArray(
-            sampleBuffer,
-            entryCount: count,
-            arrayToFill: &timingInfo,
-            entriesNeededOut: &count
-        )
-
-        for i in 0..<Int(count) {
-            if timingInfo[i].presentationTimeStamp.isValid {
-                timingInfo[i].presentationTimeStamp = CMTimeAdd(timingInfo[i].presentationTimeStamp, offset)
-            }
-            if timingInfo[i].decodeTimeStamp.isValid {
-                timingInfo[i].decodeTimeStamp = CMTimeAdd(timingInfo[i].decodeTimeStamp, offset)
-            }
-        }
-
-        var copy: CMSampleBuffer?
-        let status = CMSampleBufferCreateCopyWithNewTiming(
-            allocator: kCFAllocatorDefault,
-            sampleBuffer: sampleBuffer,
-            sampleTimingEntryCount: count,
-            sampleTimingArray: &timingInfo,
-            sampleBufferOut: &copy
-        )
-        return status == noErr ? copy : nil
     }
 
     // MARK: - SCStreamDelegate
