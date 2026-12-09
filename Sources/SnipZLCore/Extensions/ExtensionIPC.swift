@@ -46,6 +46,7 @@ public struct OCRResponse: Codable, Sendable, Equatable {
     public let mergedText: String
     public let lineCount: Int
     public let blocks: [OCRTextBlock]
+    public let qrCodes: [String]
     public let error: String?
 
     public init(
@@ -54,6 +55,7 @@ public struct OCRResponse: Codable, Sendable, Equatable {
         mergedText: String,
         lineCount: Int,
         blocks: [OCRTextBlock] = [],
+        qrCodes: [String] = [],
         error: String? = nil
     ) {
         self.ok = ok
@@ -61,11 +63,12 @@ public struct OCRResponse: Codable, Sendable, Equatable {
         self.mergedText = mergedText
         self.lineCount = lineCount
         self.blocks = blocks
+        self.qrCodes = qrCodes
         self.error = error
     }
 
     private enum CodingKeys: String, CodingKey {
-        case ok, rawText, mergedText, lineCount, blocks, error
+        case ok, rawText, mergedText, lineCount, blocks, qrCodes, error
     }
 
     public init(from decoder: Decoder) throws {
@@ -75,6 +78,7 @@ public struct OCRResponse: Codable, Sendable, Equatable {
         self.mergedText = try container.decode(String.self, forKey: .mergedText)
         self.lineCount = try container.decode(Int.self, forKey: .lineCount)
         self.blocks = try container.decodeIfPresent([OCRTextBlock].self, forKey: .blocks) ?? []
+        self.qrCodes = try container.decodeIfPresent([String].self, forKey: .qrCodes) ?? []
         self.error = try container.decodeIfPresent(String.self, forKey: .error)
     }
 }
@@ -83,17 +87,25 @@ public struct TranslateRequest: Codable, Sendable, Equatable {
     public let text: String
     public let sourceLanguage: String?
     public let targetLanguage: String
+    public let allowLanguagePackDownload: Bool?
+    public let segments: [String]?
 
-    public init(text: String, sourceLanguage: String? = nil, targetLanguage: String = "zh-Hans") {
+    public init(
+        text: String, sourceLanguage: String? = nil, targetLanguage: String = "zh-Hans",
+        allowLanguagePackDownload: Bool? = nil, segments: [String]? = nil
+    ) {
         self.text = text
         self.sourceLanguage = sourceLanguage
         self.targetLanguage = targetLanguage
+        self.allowLanguagePackDownload = allowLanguagePackDownload
+        self.segments = segments
     }
 }
 
 public struct TranslateResponse: Codable, Sendable, Equatable {
     public let ok: Bool
     public let translatedText: String
+    public let translatedSegments: [String]?
     public let detectedSourceLanguage: String?
     public let resolvedTargetLanguage: String
     public let needsLanguagePackDownload: Bool
@@ -107,10 +119,12 @@ public struct TranslateResponse: Codable, Sendable, Equatable {
         resolvedTargetLanguage: String,
         needsLanguagePackDownload: Bool = false,
         languagePackInstalled: Bool = false,
+        translatedSegments: [String]? = nil,
         error: String? = nil
     ) {
         self.ok = ok
         self.translatedText = translatedText
+        self.translatedSegments = translatedSegments
         self.detectedSourceLanguage = detectedSourceLanguage
         self.resolvedTargetLanguage = resolvedTargetLanguage
         self.needsLanguagePackDownload = needsLanguagePackDownload
@@ -121,6 +135,7 @@ public struct TranslateResponse: Codable, Sendable, Equatable {
     private enum CodingKeys: String, CodingKey {
         case ok
         case translatedText
+        case translatedSegments
         case detectedSourceLanguage
         case resolvedTargetLanguage
         case needsLanguagePackDownload
@@ -132,6 +147,7 @@ public struct TranslateResponse: Codable, Sendable, Equatable {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         self.ok = try container.decode(Bool.self, forKey: .ok)
         self.translatedText = try container.decode(String.self, forKey: .translatedText)
+        self.translatedSegments = try container.decodeIfPresent([String].self, forKey: .translatedSegments)
         self.detectedSourceLanguage = try container.decodeIfPresent(String.self, forKey: .detectedSourceLanguage)
         self.resolvedTargetLanguage = try container.decode(String.self, forKey: .resolvedTargetLanguage)
         self.needsLanguagePackDownload = try container.decodeIfPresent(Bool.self, forKey: .needsLanguagePackDownload) ?? false
@@ -158,6 +174,60 @@ public enum ExtensionIPCError: LocalizedError, Sendable {
 
 /// Pure paragraph-merging utility shared by OCR Helper and unit tests.
 public enum OCRTextPostProcessor {
+    /// Groups text by reading order, keeping independent columns separate during paragraph merging.
+    public static func readingGroups(_ blocks: [OCRTextBlock]) -> [[OCRTextBlock]] {
+        guard !blocks.isEmpty else { return [] }
+        let byY = blocks.sorted { ($0.y, $0.x, $0.id) < ($1.y, $1.x, $1.id) }
+        guard byY.count >= 4 else { return [orderedRows(byY)] }
+
+        // Try gutters to the right of a line. Both sides must contain vertically overlapping text.
+        var best: (left: [OCRTextBlock], right: [OCRTextBlock], spanning: [OCRTextBlock], score: Int)?
+        for edge in Set(byY.map { $0.x + $0.width }).sorted() {
+            let rightEdge = edge + 0.025
+            let left = byY.filter { $0.x + $0.width <= edge }
+            let right = byY.filter { $0.x >= rightEdge }
+            guard left.count >= 2, right.count >= 2,
+                  let leftBottom = left.map({ $0.y + $0.height }).max(),
+                  let rightBottom = right.map({ $0.y + $0.height }).max(),
+                  max(left[0].y, right[0].y) < min(leftBottom, rightBottom) else { continue }
+            let spanning = byY.filter { $0.x < rightEdge && $0.x + $0.width > edge }
+            let overlapTop = max(left[0].y, right[0].y)
+            let overlapBottom = min(leftBottom, rightBottom)
+            guard !spanning.contains(where: { $0.y < overlapBottom && $0.y + $0.height > overlapTop }) else { continue }
+            let score = min(left.count, right.count)
+            if let best, (score, -spanning.count) <= (best.score, -best.spanning.count) {
+                continue
+            }
+            best = (left, right, spanning, score)
+        }
+        guard let best else { return [orderedRows(byY)] }
+
+        var groups: [[OCRTextBlock]] = []
+        var lowerBound = -Double.infinity
+        for separator in best.spanning {
+            groups += readingGroups(best.left.filter { $0.y >= lowerBound && $0.y < separator.y })
+            groups += readingGroups(best.right.filter { $0.y >= lowerBound && $0.y < separator.y })
+            groups.append([separator])
+            lowerBound = separator.y
+        }
+        groups += readingGroups(best.left.filter { $0.y >= lowerBound })
+        groups += readingGroups(best.right.filter { $0.y >= lowerBound })
+        return groups
+    }
+
+    private static func orderedRows(_ byY: [OCRTextBlock]) -> [OCRTextBlock] {
+        var result: [OCRTextBlock] = []
+        var row: [OCRTextBlock] = []
+        for block in byY {
+            if let first = row.first, block.y - first.y > min(first.height, block.height) / 2 {
+                result += row.sorted { ($0.x, $0.id) < ($1.x, $1.id) }
+                row.removeAll(keepingCapacity: true)
+            }
+            row.append(block)
+        }
+        return result + row.sorted { ($0.x, $0.id) < ($1.x, $1.id) }
+    }
+
     /// Merges line-wrapped sentences intelligently while preserving genuine paragraph breaks.
     public static func mergeLines(_ lines: [String]) -> String {
         let cleaned = lines.map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }

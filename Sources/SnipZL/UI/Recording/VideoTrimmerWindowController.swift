@@ -78,6 +78,15 @@ private final class VideoTrimmerModel: ObservableObject {
     @Published var filmstrip: [NSImage] = []
     @Published var activeHandle: TrimHandleSelection = .none
     @Published var exportContainer: RecordingContainer
+    @Published var preciseTrim = false
+    @Published var isCropping = false
+    @Published var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
+    @Published var gifScale = 1.0
+    @Published var gifFPS = 15
+
+    var activeCrop: CGRect? {
+        crop == CGRect(x: 0, y: 0, width: 1, height: 1) ? nil : crop
+    }
     @Published var isExporting: Bool = false
     @Published var exportProgress: Double = 0
     @Published var statusMessage: String?
@@ -100,7 +109,7 @@ private final class VideoTrimmerModel: ObservableObject {
     }
 
     var isFullRange: Bool {
-        startTime <= 0.05 && abs(endTime - duration) <= 0.05
+        startTime == 0 && endTime == duration
     }
 
     private func loadAsset() {
@@ -191,6 +200,7 @@ private struct VideoTrimmerView: View {
     @ObservedObject var model: VideoTrimmerModel
     let onSave: (Bool) -> Void
     let onCopyFile: () -> Void
+    let onExportGIF: () -> Void
     let onRevealInFinder: (URL) -> Void
     let onDiscard: () -> Void
 
@@ -216,6 +226,12 @@ private struct VideoTrimmerView: View {
 
             // Video preview area
             CleanVideoPlayerView(player: model.player)
+                .overlay {
+                    if model.isCropping || model.activeCrop != nil {
+                        VideoCropOverlay(crop: $model.crop, videoSize: CGSize(width: model.width, height: model.height),
+                                         editable: model.isCropping && !model.isExporting)
+                    }
+                }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .background(Color.black)
 
@@ -296,6 +312,30 @@ private struct VideoTrimmerView: View {
 
                 Divider()
 
+                Toggle("按帧精确裁剪", isOn: $model.preciseTrim)
+                    .help("重新编码以按时间轴切点裁剪。关闭时优先无损导出。")
+                    .disabled(model.isExporting || model.isFullRange)
+
+                HStack {
+                    Toggle("裁切画面", isOn: $model.isCropping)
+                        .disabled(model.isExporting || model.width <= 0)
+                    if model.activeCrop != nil {
+                        Button("重置裁切") { model.crop = CGRect(x: 0, y: 0, width: 1, height: 1) }
+                            .disabled(model.isExporting)
+                    }
+                    Spacer()
+                    Picker("GIF 缩放", selection: $model.gifScale) {
+                        Text("100%").tag(1.0)
+                        Text("75%").tag(0.75)
+                        Text("50%").tag(0.5)
+                    }.fixedSize()
+                    Picker("帧率", selection: $model.gifFPS) {
+                        ForEach([10, 15, 20], id: \.self) { Text("\($0) fps").tag($0) }
+                    }.fixedSize()
+                    Button("导出 GIF…", action: onExportGIF)
+                        .disabled(model.isExporting || model.trimmedDuration <= 0)
+                }
+
                 // Export Action Bar
                 HStack(spacing: 10) {
                     Button(model.hasSaved ? "完成关闭" : "丢弃关闭", role: model.hasSaved ? nil : .destructive) {
@@ -346,6 +386,72 @@ private struct VideoTrimmerView: View {
             .background(Color(nsColor: .windowBackgroundColor))
         }
         .frame(minWidth: 740, minHeight: 540)
+    }
+}
+
+private struct VideoCropOverlay: View {
+    @Binding var crop: CGRect
+    let videoSize: CGSize
+    let editable: Bool
+    @State private var dragStart: CGRect?
+
+    private let handles = [
+        UnitPoint.topLeading, .top, .topTrailing, .leading, .trailing,
+        .bottomLeading, .bottom, .bottomTrailing
+    ]
+
+    var body: some View {
+        GeometryReader { geometry in
+            if videoSize.width > 0, videoSize.height > 0 {
+                let factor = min(geometry.size.width / videoSize.width, geometry.size.height / videoSize.height)
+                let width = videoSize.width * factor
+                let height = videoSize.height * factor
+                if width > 0, height > 0 {
+                    let box = CGRect(x: crop.minX * width, y: crop.minY * height,
+                                     width: crop.width * width, height: crop.height * height)
+                    ZStack(alignment: .topLeading) {
+                        Path { path in
+                            path.addRect(CGRect(x: 0, y: 0, width: width, height: height))
+                            path.addRect(box)
+                        }
+                        .fill(.black.opacity(0.55), style: FillStyle(eoFill: true))
+                        .allowsHitTesting(false)
+
+                        Rectangle().strokeBorder(Color.accentColor, lineWidth: 2)
+                            .frame(width: box.width, height: box.height)
+                            .offset(x: box.minX, y: box.minY)
+                            .allowsHitTesting(false)
+
+                        if editable {
+                            ForEach(Array(handles.enumerated()), id: \.offset) { _, handle in
+                                Circle().fill(.white).overlay(Circle().stroke(Color.accentColor, lineWidth: 2))
+                                    .frame(width: 12, height: 12)
+                                    .frame(width: 24, height: 24)
+                                    .contentShape(Rectangle())
+                                    .position(x: box.minX + box.width * handle.x, y: box.minY + box.height * handle.y)
+                                    .gesture(DragGesture(coordinateSpace: .named("video-frame"))
+                                        .onChanged { value in
+                                            if dragStart == nil { dragStart = crop }
+                                            guard let start = dragStart else { return }
+                                            let dx = value.translation.width / width
+                                            let dy = value.translation.height / height
+                                            let minX = handle.x == 0 ? min(start.maxX - 0.04, max(0, start.minX + dx)) : start.minX
+                                            let maxX = handle.x == 1 ? max(start.minX + 0.04, min(1, start.maxX + dx)) : start.maxX
+                                            let minY = handle.y == 0 ? min(start.maxY - 0.04, max(0, start.minY + dy)) : start.minY
+                                            let maxY = handle.y == 1 ? max(start.minY + 0.04, min(1, start.maxY + dy)) : start.maxY
+                                            crop = CGRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+                                        }
+                                        .onEnded { _ in dragStart = nil })
+                            }
+                        }
+                    }
+                    .frame(width: width, height: height)
+                    .coordinateSpace(name: "video-frame")
+                    .position(x: geometry.size.width / 2, y: geometry.size.height / 2)
+                }
+            }
+        }
+        .allowsHitTesting(editable)
     }
 }
 
@@ -502,6 +608,7 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
             model: model,
             onSave: { [weak self] saveAs in self?.exportVideo(saveAs: saveAs, copyToPasteboard: false) },
             onCopyFile: { [weak self] in self?.exportVideo(saveAs: false, copyToPasteboard: true) },
+            onExportGIF: { [weak self] in self?.exportGIF() },
             onRevealInFinder: { url in
                 NSWorkspace.shared.activateFileViewerSelecting([url])
             },
@@ -556,6 +663,12 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
 
         let resolvedContainer: RecordingContainer = destinationURL.pathExtension.lowercased() == "mov" ? .mov : container
 
+        guard destinationURL.resolvingSymlinksInPath().standardizedFileURL
+                != model.sourceURL.resolvingSymlinksInPath().standardizedFileURL else {
+            model.statusMessage = "请选择与源视频不同的保存位置。"
+            return
+        }
+
         model.isExporting = true
         model.exportProgress = 0
         model.statusMessage = nil
@@ -563,7 +676,9 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
         let src = model.sourceURL
         let start = model.startTime
         let end = model.endTime
-        let fullRange = model.isFullRange
+        let crop = model.activeCrop
+        let fullRange = model.isFullRange && crop == nil
+        let preferPassthrough = fullRange || !model.preciseTrim
         let sameContainer = src.pathExtension.lowercased() == destinationURL.pathExtension.lowercased()
 
         Task { @MainActor [weak self] in
@@ -586,7 +701,8 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
                         endSeconds: end,
                         outputURL: destinationURL,
                         container: resolvedContainer,
-                        preferPassthrough: true,
+                        preferPassthrough: preferPassthrough,
+                        crop: crop,
                         onProgress: { [weak self] frac in
                             Task { @MainActor in
                                 self?.model.exportProgress = frac
@@ -608,6 +724,41 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
                 }
             } catch {
                 self.model.statusMessage = error.localizedDescription
+            }
+        }
+    }
+
+    private func exportGIF() {
+        guard !model.isExporting else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.gif]
+        panel.directoryURL = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
+        panel.nameFieldStringValue = settings.makeFileName(type: "recording", fileExtension: "gif")
+        guard panel.runModal() == .OK, let destination = panel.url else { return }
+
+        model.isExporting = true
+        model.exportProgress = 0
+        model.statusMessage = nil
+        let scale = model.gifScale
+        let fps = model.gifFPS
+        let start = model.startTime
+        let end = model.endTime
+        let crop = model.activeCrop
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { model.isExporting = false }
+            do {
+                let url = try await VideoTrimExporter.exportGIF(
+                    sourceURL: model.sourceURL, startSeconds: start, endSeconds: end, outputURL: destination,
+                    scale: scale, framesPerSecond: fps, crop: crop
+                ) { [weak self] progress in
+                    Task { @MainActor in self?.model.exportProgress = progress }
+                }
+                model.hasSaved = true
+                model.lastExportedURL = url
+                EphemeralToastHUD.show("已导出 GIF \(url.lastPathComponent)")
+            } catch {
+                model.statusMessage = error.localizedDescription
             }
         }
     }

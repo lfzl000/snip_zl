@@ -1,6 +1,5 @@
 import AppKit
 import SnipZLCore
-import UniformTypeIdentifiers
 import UserNotifications
 
 /// Orchestrates multi-display frozen screenshot capture, interactive region/window selection,
@@ -41,8 +40,9 @@ final class CaptureSessionController {
     private let onFinish: () -> Void
 
     private var entries: [(panel: CaptureOverlayPanel, view: CaptureOverlayView)] = []
+    private var captureModeDisplayID: CGDirectDisplayID?
     private var scrollController: ScrollCaptureController?
-    private var scrollResultWindow: ScrollResultWindowController?
+    private var isEditingScrollResult = false
     private var captureTask: Task<Void, Never>?
     private var isFinished = false
 
@@ -65,6 +65,7 @@ final class CaptureSessionController {
     }
 
     func start() {
+        let triggerLocation = NSEvent.mouseLocation
         captureTask = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
@@ -77,7 +78,7 @@ final class CaptureSessionController {
                     self.finishSession()
                     return
                 }
-                self.presentOverlays(for: snapshots)
+                self.presentOverlays(for: snapshots, triggerLocation: triggerLocation)
             } catch {
                 guard !self.isFinished else { return }
                 self.showCaptureError(error)
@@ -86,52 +87,21 @@ final class CaptureSessionController {
         }
     }
 
-    private func presentOverlays(for snapshots: [DisplayCaptureSnapshot]) {
-        let mouseGlobal = NSEvent.mouseLocation
-        var activeEntry: (panel: CaptureOverlayPanel, view: CaptureOverlayView)?
+    private func presentOverlays(for snapshots: [DisplayCaptureSnapshot], triggerLocation: CGPoint) {
+        let pointerLocation = NSEvent.mouseLocation
+        let activeDisplayID = snapshots.first { $0.screen.frame.contains(pointerLocation) }?.displayID
+            ?? snapshots.first { $0.screen.frame.contains(triggerLocation) }?.displayID
+            ?? snapshots.first { $0.displayID == CGMainDisplayID() }?.displayID
+            ?? snapshots.first?.displayID
 
         for snapshot in snapshots {
             let panel = CaptureOverlayPanel(screen: snapshot.screen)
-            let view = CaptureOverlayView(
-                snapshot: snapshot,
-                settings: settings,
-                extensionManager: extensionManager,
-                instantAction: mode.instantAction,
-                delegate: CaptureOverlayView.Delegate(
-                    onDidStartSelectionOnThisDisplay: { [weak self] activeDisplayID in
-                        self?.clearSelectionsOnOtherDisplays(except: activeDisplayID)
-                    },
-                    onStartScrollCapture: { [weak self] snap, rect in
-                        self?.transitionToManualScrollCapture(snapshot: snap, regionLocalFlipped: rect)
-                    },
-                    onOCRImage: { [weak self] cgImage in
-                        self?.finishSession()
-                        self?.onOCRImage(cgImage)
-                    },
-                    onTranslateImage: { [weak self] cgImage in
-                        self?.finishSession()
-                        self?.onTranslateImage(cgImage)
-                    },
-                    onCopyImage: { [weak self] cgImage, shadowCtx in
-                        self?.handleCopyImage(cgImage, shadowContext: shadowCtx)
-                    },
-                    onSaveImage: { [weak self] cgImage, shadowCtx, showSavePanel in
-                        self?.handleSaveImage(cgImage, shadowContext: shadowCtx, showSavePanel: showSavePanel)
-                    },
-                    onCopyColorString: { [weak self] colorText in
-                        self?.handleCopyHexColor(colorText)
-                    },
-                    onCancelSession: { [weak self] in
-                        self?.finishSession()
-                    }
-                )
-            )
+            let view = makeOverlay(for: snapshot, instantAction: mode.instantAction)
             panel.contentView = view
             entries.append((panel, view))
-
-            if snapshot.screen.frame.contains(mouseGlobal) {
-                activeEntry = (panel, view)
-            }
+        }
+        if let activeDisplayID {
+            moveCaptureModeControl(to: activeDisplayID)
         }
 
         NSApp.activate(ignoringOtherApps: true)
@@ -139,10 +109,79 @@ final class CaptureSessionController {
             entry.panel.orderFrontRegardless()
         }
 
-        if let target = activeEntry ?? entries.first {
+        if let target = entries.first(where: { $0.view.snapshot.displayID == activeDisplayID }) {
             target.panel.makeKeyAndOrderFront(nil)
             target.panel.makeFirstResponder(target.view)
             target.view.initializeCursorStateIfInside()
+        }
+    }
+
+    private func makeOverlay(
+        for snapshot: DisplayCaptureSnapshot,
+        instantAction: CaptureOverlayView.InstantAction
+    ) -> CaptureOverlayView {
+        CaptureOverlayView(
+            snapshot: snapshot,
+            settings: settings,
+            extensionManager: extensionManager,
+            instantAction: instantAction,
+            isScrollResult: isEditingScrollResult,
+            delegate: CaptureOverlayView.Delegate(
+                onPointerOverDisplay: { [weak self] displayID in
+                    self?.moveCaptureModeControl(to: displayID)
+                },
+                onDidStartSelectionOnThisDisplay: { [weak self] activeDisplayID in
+                    self?.clearSelectionsOnOtherDisplays(except: activeDisplayID)
+                },
+                onSelectScrollMode: { [weak self] isScrolling in
+                    guard let self else { return }
+                    for entry in self.entries {
+                        entry.view.setScrollMode(isScrolling)
+                    }
+                },
+                onStartScrollCapture: { [weak self] snap, rect in
+                    self?.transitionToManualScrollCapture(snapshot: snap, regionLocalFlipped: rect)
+                },
+                onPinImage: { [weak self] image in
+                    guard let self else { return }
+                    self.finishSession()
+                    PinnedScreenshotWindow.show(
+                        image, on: snapshot.screen, settings: self.settings,
+                        type: self.isEditingScrollResult ? "scroll" : "screenshot"
+                    )
+                },
+                onOCRImage: { [weak self] image in
+                    guard let self else { return }
+                    self.finishSession()
+                    self.onOCRImage(image)
+                },
+                onTranslateImage: { [weak self] image in
+                    guard let self else { return }
+                    self.finishSession()
+                    self.onTranslateImage(image)
+                },
+                onCopyImage: { [weak self] image, shadowContext in
+                    self?.handleCopyImage(image, shadowContext: shadowContext)
+                },
+                onSaveImage: { [weak self] image, shadowContext, saveAs in
+                    self?.handleSaveImage(image, shadowContext: shadowContext, showSavePanel: saveAs)
+                },
+                onCopyColorString: { [weak self] color in
+                    self?.handleCopyHexColor(color)
+                },
+                onCancelSession: { [weak self] in
+                    self?.finishSession()
+                }
+            )
+        )
+    }
+
+    private func moveCaptureModeControl(to displayID: CGDirectDisplayID) {
+        guard displayID != captureModeDisplayID,
+              entries.allSatisfy({ $0.view.isWaitingForSelection }) else { return }
+        captureModeDisplayID = displayID
+        for entry in entries {
+            entry.view.setCaptureModeControlActive(entry.view.snapshot.displayID == displayID)
         }
     }
 
@@ -168,7 +207,7 @@ final class CaptureSessionController {
             regionLocalFlipped: regionLocalFlipped,
             settings: settings,
             onCompleteImage: { [weak self] longImage in
-                self?.presentScrollResultWindow(longImage)
+                self?.presentScrollResult(longImage, screen: screen, displayID: displayID)
             },
             onCancel: { [weak self] in
                 self?.finishSession()
@@ -178,35 +217,31 @@ final class CaptureSessionController {
         controller.start()
     }
 
-    private func presentScrollResultWindow(_ longImage: CGImage) {
+    private func presentScrollResult(_ image: CGImage, screen: NSScreen, displayID: CGDirectDisplayID) {
+        guard !isFinished, sessionManager.state == .scrollingCapture else { return }
         scrollController = nil
+        sessionManager.transition(to: .capturing)
+        isEditingScrollResult = true
 
-        let resultWindow = ScrollResultWindowController(
-            image: longImage,
-            settings: settings,
-            extensionManager: extensionManager,
-            onCopy: { [weak self] img in
-                self?.handleCopyImage(img, shadowContext: nil)
-            },
-            onSave: { [weak self] img, saveAs in
-                self?.handleSaveImage(img, shadowContext: nil, showSavePanel: saveAs)
-            },
-            onOCR: { [weak self] img in
-                self?.finishSession()
-                self?.onOCRImage(img)
-            },
-            onTranslate: { [weak self] img in
-                self?.finishSession()
-                self?.onTranslateImage(img)
-            },
-            onClose: { [weak self] in
-                self?.scrollResultWindow = nil
-                self?.finishSession()
-            }
+        let panel = CaptureOverlayPanel(screen: screen)
+        let width = min(CGFloat(image.width) / screen.backingScaleFactor, screen.visibleFrame.width - 80)
+        let scale = CGFloat(image.width) / width
+        let size = CGSize(width: width, height: CGFloat(image.height) / scale)
+        let snapshot = DisplayCaptureSnapshot(
+            displayID: displayID,
+            screen: screen,
+            displayBoundsCG: CGRect(origin: .zero, size: size),
+            scaleFactor: scale,
+            image: image,
+            localWindows: []
         )
-        scrollResultWindow = resultWindow
+        let editor = makeOverlay(for: snapshot, instantAction: .none)
+        let container = ScrollCaptureEditingView(editor: editor, screen: screen)
+        panel.contentView = container
+        entries.append((panel, editor))
         NSApp.activate(ignoringOtherApps: true)
-        resultWindow.showWindow(nil)
+        panel.makeKeyAndOrderFront(nil)
+        panel.makeFirstResponder(editor)
     }
 
     // MARK: - Export Actions
@@ -232,18 +267,7 @@ final class CaptureSessionController {
         let dy = shadowCapture.windowRectInImagePoints.minY - shadowContext.selectionRectPoints.minY
         let shiftedAnnotations: [AnnotationItem] = shadowContext.annotations.map { item in
             var copy = item
-            switch item.geometry {
-            case .rectangle(let r, let cr, let filled):
-                copy.geometry = .rectangle(rect: r.offsetBy(dx: dx, dy: dy), cornerRadius: cr, filled: filled)
-            case .ellipse(let r, let filled):
-                copy.geometry = .ellipse(rect: r.offsetBy(dx: dx, dy: dy), filled: filled)
-            case .line(let a, let b):
-                copy.geometry = .line(start: CGPoint(x: a.x + dx, y: a.y + dy), end: CGPoint(x: b.x + dx, y: b.y + dy))
-            case .arrow(let a, let b):
-                copy.geometry = .arrow(start: CGPoint(x: a.x + dx, y: a.y + dy), end: CGPoint(x: b.x + dx, y: b.y + dy))
-            case .text(let origin, let text, let size, let backdrop):
-                copy.geometry = .text(origin: CGPoint(x: origin.x + dx, y: origin.y + dy), content: text, fontSize: size, backdrop: backdrop)
-            }
+            copy.translate(dx: dx, dy: dy)
             return copy
         }
 
@@ -252,7 +276,7 @@ final class CaptureSessionController {
             displaySizePoints: shadowCapture.contentSizePoints,
             cropRectPoints: CGRect(origin: .zero, size: shadowCapture.contentSizePoints),
             annotations: shiftedAnnotations
-        ) ?? shadowCapture.image
+        ) ?? fallback
     }
 
     private func handleCopyImage(
@@ -261,34 +285,15 @@ final class CaptureSessionController {
     ) {
         if let shadowContext {
             finishSession()
-            Task { @MainActor [weak self] in
-                guard let self else { return }
+            Task { @MainActor in
                 let resolved = await self.resolveExportImage(fallback: cgImage, shadowContext: shadowContext)
-                self.writeImageToPasteboardAndNotify(resolved)
+                ScreenshotExport.copy(resolved, settings: self.settings)
             }
             return
         }
 
         finishSession()
-        writeImageToPasteboardAndNotify(cgImage)
-    }
-
-    private func writeImageToPasteboardAndNotify(_ cgImage: CGImage) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-
-        let item = NSPasteboardItem()
-        if let pngData = AnnotationRenderer.encode(image: cgImage, format: .png) {
-            item.setData(pngData, forType: .png)
-        }
-        let rep = NSBitmapImageRep(cgImage: cgImage)
-        if let tiffData = rep.tiffRepresentation {
-            item.setData(tiffData, forType: .tiff)
-        }
-        pasteboard.writeObjects([item])
-
-        playFeedbackSoundIfNeeded()
-        EphemeralToastHUD.show("已复制截图（\(cgImage.width) × \(cgImage.height) px）")
+        ScreenshotExport.copy(cgImage, settings: settings)
     }
 
     private func handleCopyHexColor(_ hex: String) {
@@ -296,7 +301,7 @@ final class CaptureSessionController {
         pasteboard.clearContents()
         pasteboard.setString(hex, forType: .string)
 
-        playFeedbackSoundIfNeeded()
+        ScreenshotExport.playFeedbackSoundIfNeeded(settings)
         finishSession()
         EphemeralToastHUD.show("已复制色值 \(hex)")
     }
@@ -306,75 +311,13 @@ final class CaptureSessionController {
         shadowContext: CaptureOverlayView.WindowShadowExportContext?,
         showSavePanel: Bool
     ) {
-        let format = settings.imageFormat
-        let quality = settings.jpegQuality
-        let defaultDir = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
-        let prefix = (mode == .manualScroll || scrollResultWindow != nil) ? "scroll" : "screenshot"
-        let defaultName = settings.makeFileName(type: prefix, fileExtension: format.fileExtension)
-
-        // Tear down overlays BEFORE presenting Save As dialog or capturing clean window shadow.
+        let prefix = isEditingScrollResult ? "scroll" : "screenshot"
         finishSession()
 
-        Task { @MainActor [weak self] in
-            guard let self else { return }
+        Task { @MainActor in
             let finalImage = await self.resolveExportImage(fallback: cgImage, shadowContext: shadowContext)
-            guard let encoded = AnnotationRenderer.encode(image: finalImage, format: format, jpegQuality: quality) else {
-                return
-            }
-
-            if showSavePanel {
-                let panel = NSSavePanel()
-                panel.directoryURL = defaultDir
-                panel.nameFieldStringValue = defaultName
-                panel.allowedContentTypes = [format == .png ? .png : .jpeg]
-                panel.canCreateDirectories = true
-
-                NSApp.activate(ignoringOtherApps: true)
-                if panel.runModal() == .OK, let dest = panel.url {
-                    self.writeImageData(encoded, to: dest)
-                }
-            } else {
-                try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
-                let dest = self.uniqueFileURL(in: defaultDir, fileName: defaultName)
-                self.writeImageData(encoded, to: dest)
-            }
+            ScreenshotExport.save(finalImage, settings: self.settings, type: prefix, showSavePanel: showSavePanel)
         }
-    }
-
-    private func writeImageData(_ data: Data, to url: URL) {
-        do {
-            try data.write(to: url, options: .atomic)
-            playFeedbackSoundIfNeeded()
-            EphemeralToastHUD.show("已保存至 \(url.lastPathComponent)")
-        } catch {
-            let alert = NSAlert()
-            alert.messageText = "保存截图失败"
-            alert.informativeText = error.localizedDescription
-            alert.alertStyle = .warning
-            NSApp.activate(ignoringOtherApps: true)
-            alert.runModal()
-        }
-    }
-
-    private func uniqueFileURL(in directory: URL, fileName: String) -> URL {
-        let candidate = directory.appendingPathComponent(fileName)
-        guard FileManager.default.fileExists(atPath: candidate.path) else {
-            return candidate
-        }
-        let stem = candidate.deletingPathExtension().lastPathComponent
-        let ext = candidate.pathExtension
-        for idx in 1...999 {
-            let alt = directory.appendingPathComponent("\(stem)_\(idx).\(ext)")
-            if !FileManager.default.fileExists(atPath: alt.path) {
-                return alt
-            }
-        }
-        return candidate
-    }
-
-    private func playFeedbackSoundIfNeeded() {
-        guard settings.playSoundFeedback else { return }
-        NSSound(named: NSSound.Name("Pop"))?.play()
     }
 
     private func showCaptureError(_ error: Error) {
@@ -396,6 +339,7 @@ final class CaptureSessionController {
     private func teardownOverlaysOnly() {
         captureTask?.cancel()
         captureTask = nil
+        captureModeDisplayID = nil
         for entry in entries {
             entry.view.teardown()
             entry.panel.contentView = nil
@@ -411,8 +355,6 @@ final class CaptureSessionController {
         teardownOverlaysOnly()
         scrollController?.teardown()
         scrollController = nil
-        scrollResultWindow?.close()
-        scrollResultWindow = nil
     }
 }
 

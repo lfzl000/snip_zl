@@ -24,6 +24,13 @@ public final class AnnotationStore {
 
     public init() {}
 
+    public var nextStepNumber: Int {
+        (items.compactMap { item -> Int? in
+            if case .step(_, let number) = item.geometry { return number }
+            return nil
+        }.max() ?? 0) + 1
+    }
+
     public var canUndo: Bool { !undoStack.isEmpty }
     public var canRedo: Bool { !redoStack.isEmpty }
 
@@ -99,7 +106,7 @@ public final class AnnotationStore {
 
     public func boundingBox(of item: AnnotationItem) -> CGRect {
         switch item.geometry {
-        case .rectangle(let rect, _, _), .ellipse(let rect, _):
+        case .rectangle(let rect, _, _), .ellipse(let rect, _), .redaction(let rect, _):
             return rect.standardized
         case .line(let start, let end), .arrow(let start, let end):
             let minX = min(start.x, end.x)
@@ -107,6 +114,8 @@ public final class AnnotationStore {
             let maxX = max(start.x, end.x)
             let maxY = max(start.y, end.y)
             return CGRect(x: minX, y: minY, width: max(maxX - minX, 1), height: max(maxY - minY, 1))
+        case .stroke, .step:
+            return item.pointBounds
         case .text(let origin, let content, let fontSize, _):
             let size = AnnotationRenderer.measureText(content, fontSize: fontSize)
             return CGRect(x: origin.x, y: origin.y, width: max(size.width + 12, 24), height: max(size.height + 8, fontSize + 8))
@@ -118,7 +127,7 @@ public final class AnnotationStore {
         guard let item = selectedItem else { return nil }
 
         switch item.geometry {
-        case .rectangle(let rawRect, _, _), .ellipse(let rawRect, _):
+        case .rectangle(let rawRect, _, _), .ellipse(let rawRect, _), .redaction(let rawRect, _):
             let rect = rawRect.standardized
             let corners: [(AnnotationHandle, CGPoint)] = [
                 (.topLeft, CGPoint(x: rect.minX, y: rect.minY)),
@@ -136,7 +145,7 @@ public final class AnnotationStore {
             if hypot(point.x - end.x, point.y - end.y) <= tolerance { return .lineEnd }
             return nil
 
-        case .text:
+        case .text, .stroke, .step:
             return nil
         }
     }
@@ -152,31 +161,7 @@ public final class AnnotationStore {
     }
 
     public func translateItem(id: UUID, dx: CGFloat, dy: CGFloat) {
-        updateItem(id: id, recordUndo: false) { item in
-            switch item.geometry {
-            case .rectangle(let rect, let cornerRadius, let filled):
-                item.geometry = .rectangle(rect: rect.offsetBy(dx: dx, dy: dy), cornerRadius: cornerRadius, filled: filled)
-            case .ellipse(let rect, let filled):
-                item.geometry = .ellipse(rect: rect.offsetBy(dx: dx, dy: dy), filled: filled)
-            case .line(let start, let end):
-                item.geometry = .line(
-                    start: CGPoint(x: start.x + dx, y: start.y + dy),
-                    end: CGPoint(x: end.x + dx, y: end.y + dy)
-                )
-            case .arrow(let start, let end):
-                item.geometry = .arrow(
-                    start: CGPoint(x: start.x + dx, y: start.y + dy),
-                    end: CGPoint(x: end.x + dx, y: end.y + dy)
-                )
-            case .text(let origin, let content, let fontSize, let backdrop):
-                item.geometry = .text(
-                    origin: CGPoint(x: origin.x + dx, y: origin.y + dy),
-                    content: content,
-                    fontSize: fontSize,
-                    backdrop: backdrop
-                )
-            }
-        }
+        updateItem(id: id) { $0.translate(dx: dx, dy: dy) }
     }
 
     public func moveHandle(_ handle: AnnotationHandle, of id: UUID, to point: CGPoint) {
@@ -200,7 +185,9 @@ public final class AnnotationStore {
                 } else if handle == .lineEnd {
                     item.geometry = .arrow(start: start, end: point)
                 }
-            case .text:
+            case .redaction(let rect, let mosaic):
+                item.geometry = .redaction(rect: Self.resizeRect(rect, handle: handle, to: point), mosaic: mosaic)
+            case .text, .stroke, .step:
                 break
             }
         }
@@ -269,6 +256,14 @@ public final class AnnotationStore {
         case .line(let start, let end), .arrow(let start, let end):
             return Self.distanceFromPoint(point, toSegmentStart: start, end: end) <= pad
 
+        case .redaction(let rect, _):
+            return rect.insetBy(dx: -pad, dy: -pad).contains(point)
+        case .step(let center, _):
+            return hypot(point.x - center.x, point.y - center.y) <= item.stepRadius + tolerance
+        case .stroke(let points, _):
+            return zip(points, points.dropFirst()).contains { first, second in
+                Self.distanceFromPoint(point, toSegmentStart: first, end: second) <= item.strokeDisplayWidth / 2 + tolerance
+            }
         case .text:
             return boundingBox(of: item).insetBy(dx: -4, dy: -4).contains(point)
         }

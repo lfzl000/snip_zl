@@ -81,50 +81,45 @@ struct SnipZLOCRHelperMain {
         }
 
         let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        let qrRequest = VNDetectBarcodesRequest()
+        qrRequest.symbologies = [.qr]
+        try? handler.perform([qrRequest])
+        var seenCodes = Set<String>()
+        let qrCodes = (qrRequest.results ?? []).compactMap(\.payloadStringValue)
+            .filter { seenCodes.insert($0).inserted }
         do {
             try handler.perform([vnRequest])
         } catch {
-            return OCRResponse(ok: false, rawText: "", mergedText: "", lineCount: 0, error: "Vision 识别失败：\(error.localizedDescription)")
+            return OCRResponse(
+                ok: !qrCodes.isEmpty, rawText: "", mergedText: "", lineCount: 0,
+                qrCodes: qrCodes, error: qrCodes.isEmpty ? "Vision 识别失败：\(error.localizedDescription)" : nil
+            )
         }
-
         let observations = vnRequest.results ?? []
-        let sorted = observations.sorted { lhs, rhs in
-            let dy = abs(lhs.boundingBox.midY - rhs.boundingBox.midY)
-            if dy > 0.02 {
-                return lhs.boundingBox.midY > rhs.boundingBox.midY
-            }
-            return lhs.boundingBox.minX < rhs.boundingBox.minX
-        }
-
-        var lines: [String] = []
-        var blocks: [OCRTextBlock] = []
-        lines.reserveCapacity(sorted.count)
-        blocks.reserveCapacity(sorted.count)
-
-        for (idx, obs) in sorted.enumerated() {
-            guard let text = obs.topCandidates(1).first?.string else { continue }
-            lines.append(text)
-            let box = obs.boundingBox // Vision normalized bottom-left origin
-            blocks.append(
-                OCRTextBlock(
-                    id: idx,
-                    text: text,
-                    x: Double(box.minX),
-                    y: Double(max(0, 1.0 - box.maxY)),
-                    width: Double(box.width),
-                    height: Double(box.height)
-                )
+        let recognized = observations.enumerated().compactMap { idx, observation -> OCRTextBlock? in
+            guard let text = observation.topCandidates(1).first?.string else { return nil }
+            let box = observation.boundingBox // Vision normalized bottom-left origin
+            return OCRTextBlock(
+                id: idx,
+                text: text,
+                x: Double(box.minX),
+                y: Double(max(0, 1.0 - box.maxY)),
+                width: Double(box.width),
+                height: Double(box.height)
             )
         }
 
-        let rawText = lines.joined(separator: "\n")
-        let mergedText = OCRTextPostProcessor.mergeLines(lines)
+        let groups = OCRTextPostProcessor.readingGroups(recognized)
+        let blocks = groups.flatMap { $0 }
+        let rawText = blocks.map(\.text).joined(separator: "\n")
+        let mergedText = groups.map { OCRTextPostProcessor.mergeLines($0.map(\.text)) }.joined(separator: "\n\n")
         return OCRResponse(
             ok: true,
             rawText: rawText,
             mergedText: mergedText,
-            lineCount: lines.count,
-            blocks: blocks
+            lineCount: blocks.count,
+            blocks: blocks,
+            qrCodes: qrCodes
         )
     }
 }

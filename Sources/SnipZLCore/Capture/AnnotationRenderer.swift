@@ -1,4 +1,6 @@
 import CoreGraphics
+import CoreImage
+import CoreImage.CIFilterBuiltins
 import CoreText
 import Foundation
 import ImageIO
@@ -7,15 +9,18 @@ import UniformTypeIdentifiers
 /// Pure CoreGraphics vector annotation renderer and Retina-sharp image exporter.
 /// Shared between live flipped-view preview and offscreen Retina export for exact 1:1 WYSIWYG output.
 public enum AnnotationRenderer {
+    private static let imageContext = CIContext()
     /// Renders a list of annotations into a top-left-origin (flipped) CGContext in point coordinates.
     public static func draw(
         annotations: [AnnotationItem],
         in context: CGContext,
         selectedID: UUID? = nil,
-        drawSelectionHandles: Bool = false
+        drawSelectionHandles: Bool = false,
+        sourceImage: CGImage? = nil,
+        sourceSize: CGSize = .zero
     ) {
         for item in annotations {
-            draw(item: item, in: context)
+            draw(item: item, in: context, sourceImage: sourceImage, sourceSize: sourceSize)
             if drawSelectionHandles, item.id == selectedID {
                 drawSelectionOverlay(for: item, in: context)
             }
@@ -23,7 +28,9 @@ public enum AnnotationRenderer {
     }
 
     /// Renders a single annotation in top-left-origin (flipped) coordinates.
-    public static func draw(item: AnnotationItem, in context: CGContext) {
+    public static func draw(
+        item: AnnotationItem, in context: CGContext, sourceImage: CGImage? = nil, sourceSize: CGSize = .zero
+    ) {
         context.saveGState()
         defer { context.restoreGState() }
 
@@ -84,9 +91,83 @@ public enum AnnotationRenderer {
         case .arrow(let start, let end):
             drawArrow(from: start, to: end, lineWidth: item.lineWidth, color: cgColor, in: context)
 
+        case .redaction(let rect, let mosaic):
+            drawRedaction(rect: rect, mosaic: mosaic, strength: item.lineWidth, sourceImage: sourceImage,
+                          sourceSize: sourceSize, in: context)
+
+        case .stroke(let points, let highlighted):
+            guard let first = points.first else { return }
+            context.setLineWidth(item.strokeDisplayWidth)
+            if highlighted {
+                context.setAlpha(0.42)
+                context.setBlendMode(.multiply)
+            }
+            context.move(to: first)
+            context.addLines(between: points)
+            context.strokePath()
+
+        case .step(let center, let number):
+            let radius = item.stepRadius
+            let rect = CGRect(x: center.x - radius, y: center.y - radius, width: radius * 2, height: radius * 2)
+            context.fillEllipse(in: rect)
+            let font = CTFontCreateWithName("Helvetica-Bold" as CFString, radius * 1.25, nil)
+            let luminance = item.color.red * 0.213 + item.color.green * 0.715 + item.color.blue * 0.072
+            let ink = CGColor(gray: luminance > 0.68 ? 0 : 1, alpha: 1)
+            let line = CTLineCreateWithAttributedString(NSAttributedString(
+                string: String(number), attributes: [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTForegroundColorAttributeName as String): ink
+                ]
+            ))
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            let width = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+            context.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
+            context.textPosition = CGPoint(x: center.x - width / 2, y: center.y + (ascent - descent) / 2)
+            CTLineDraw(line, context)
+
         case .text(let origin, let content, let fontSize, let backdrop):
             drawText(content, at: origin, fontSize: fontSize, color: cgColor, backdrop: backdrop, in: context)
         }
+    }
+
+    private static func drawRedaction(
+        rect: CGRect, mosaic: Bool, strength: CGFloat, sourceImage: CGImage?, sourceSize: CGSize, in context: CGContext
+    ) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        // An unavailable effect still covers the source pixels.
+        context.setFillColor(CGColor(gray: 0, alpha: 1))
+        context.fill(rect)
+        guard let sourceImage, sourceSize.width > 0, sourceSize.height > 0 else { return }
+
+        let sx = CGFloat(sourceImage.width) / sourceSize.width
+        let sy = CGFloat(sourceImage.height) / sourceSize.height
+        let full = CIImage(cgImage: sourceImage)
+        let pixels = CGRect(x: rect.minX * sx, y: full.extent.height - rect.maxY * sy,
+                            width: rect.width * sx, height: rect.height * sy)
+            .integral.intersection(full.extent)
+        guard !pixels.isEmpty, !pixels.isNull else { return }
+        let input = full.cropped(to: pixels).clampedToExtent()
+        let output: CIImage?
+        if mosaic {
+            let filter = CIFilter.pixellate()
+            filter.inputImage = input
+            filter.center = CGPoint(x: pixels.midX, y: pixels.midY)
+            filter.scale = Float(max(8, strength * 5) * sx)
+            output = filter.outputImage
+        } else {
+            let filter = CIFilter.gaussianBlur()
+            filter.inputImage = input
+            filter.radius = Float(max(3, strength * 3) * sx)
+            output = filter.outputImage
+        }
+        guard let output, let filtered = imageContext.createCGImage(output, from: pixels) else { return }
+        let frame = CGRect(x: pixels.minX / sx, y: (full.extent.height - pixels.maxY) / sy,
+                           width: pixels.width / sx, height: pixels.height / sy)
+        context.clip(to: rect)
+        context.translateBy(x: 0, y: frame.minY + frame.maxY)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(filtered, in: frame)
     }
 
     /// Exports a Retina-resolution cropped `CGImage` composited with all vector annotations.
@@ -133,7 +214,7 @@ public enum AnnotationRenderer {
             space: colorSpace,
             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
         ) else {
-            return cropped
+            return nil
         }
 
         ctx.interpolationQuality = .high
@@ -149,7 +230,7 @@ public enum AnnotationRenderer {
         ctx.scaleBy(x: scaleX, y: -scaleY)
         ctx.translateBy(x: -normalizedCrop.origin.x, y: -normalizedCrop.origin.y)
 
-        draw(annotations: annotations, in: ctx, selectedID: nil, drawSelectionHandles: false)
+        draw(annotations: annotations, in: ctx, sourceImage: sourceImage, sourceSize: displaySizePoints)
         return ctx.makeImage()
     }
 
@@ -346,7 +427,7 @@ public enum AnnotationRenderer {
         let white = CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1)
 
         switch item.geometry {
-        case .rectangle(let rawRect, _, _), .ellipse(let rawRect, _):
+        case .rectangle(let rawRect, _, _), .ellipse(let rawRect, _), .redaction(let rawRect, _):
             let rect = rawRect.standardized
             context.setStrokeColor(accent)
             context.setLineWidth(1)
@@ -364,6 +445,12 @@ public enum AnnotationRenderer {
 
         case .line(let start, let end), .arrow(let start, let end):
             drawHandles([start, end], fill: white, stroke: accent, in: context)
+
+        case .stroke, .step:
+            context.setStrokeColor(accent)
+            context.setLineWidth(1)
+            context.setLineDash(phase: 0, lengths: [4, 3])
+            context.stroke(item.pointBounds.insetBy(dx: -3, dy: -3))
 
         case .text(let origin, let content, let fontSize, _):
             let size = measureText(content, fontSize: fontSize)

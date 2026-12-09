@@ -3,8 +3,9 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${1:-release}"
-VERSION="${EXT_VERSION:-0.1.0}"
-BASE_DOWNLOAD_URL="${BASE_DOWNLOAD_URL:-file://$ROOT_DIR/build/extensions}"
+VERSION="${EXT_VERSION:-0.2.1}"
+BASE_DOWNLOAD_URL="${BASE_DOWNLOAD_URL:-}"
+DOWNLOAD_PREFIX="${BASE_DOWNLOAD_URL:+${BASE_DOWNLOAD_URL%/}/}"
 
 resolve_sign_identity() {
     if [[ -n "${SIGN_IDENTITY:-}" ]]; then
@@ -84,7 +85,7 @@ cat > "$OUT_DIR/extensions-manifest.json" <<EOF
       "id": "com.snipzl.ext.ocr",
       "version": "$VERSION",
       "minAppVersion": "0.1.0",
-      "downloadURL": "$BASE_DOWNLOAD_URL/snipzl-ocr-helper",
+      "downloadURL": "${DOWNLOAD_PREFIX}snipzl-ocr-helper",
       "sizeBytes": $OCR_SIZE,
       "sha256": "$OCR_SHA",
       "executableName": "snipzl-ocr-helper"
@@ -93,7 +94,7 @@ cat > "$OUT_DIR/extensions-manifest.json" <<EOF
       "id": "com.snipzl.ext.translate",
       "version": "$VERSION",
       "minAppVersion": "0.1.0",
-      "downloadURL": "$BASE_DOWNLOAD_URL/snipzl-translate-helper",
+      "downloadURL": "${DOWNLOAD_PREFIX}snipzl-translate-helper",
       "sizeBytes": $TRANS_SIZE,
       "sha256": "$TRANS_SHA",
       "executableName": "snipzl-translate-helper"

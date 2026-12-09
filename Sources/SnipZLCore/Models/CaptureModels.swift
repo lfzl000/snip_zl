@@ -156,7 +156,7 @@ public struct ToolStylePreset: Codable, Sendable, Equatable {
     }
 }
 
-/// Core P0 annotation tool kinds.
+/// Available annotation tools.
 public enum AnnotationToolKind: String, Codable, Sendable, CaseIterable, Identifiable {
     case select
     case rectangle
@@ -164,6 +164,11 @@ public enum AnnotationToolKind: String, Codable, Sendable, CaseIterable, Identif
     case line
     case arrow
     case text
+    case mosaic
+    case blur
+    case pen
+    case highlighter
+    case step
 
     public var id: String { rawValue }
 
@@ -175,6 +180,11 @@ public enum AnnotationToolKind: String, Codable, Sendable, CaseIterable, Identif
         case .line: return "直线"
         case .arrow: return "箭头"
         case .text: return "文字"
+        case .mosaic: return "马赛克"
+        case .blur: return "高斯模糊"
+        case .pen: return "自由画笔"
+        case .highlighter: return "荧光笔"
+        case .step: return "步骤编号"
         }
     }
 }
@@ -216,7 +226,66 @@ public struct AnnotationItem: Identifiable, Sendable, Equatable {
         case ellipse(rect: CGRect, filled: Bool)
         case line(start: CGPoint, end: CGPoint)
         case arrow(start: CGPoint, end: CGPoint)
+        case redaction(rect: CGRect, mosaic: Bool)
+        case stroke(points: [CGPoint], highlighted: Bool)
+        case step(center: CGPoint, number: Int)
         case text(origin: CGPoint, content: String, fontSize: CGFloat, backdrop: TextBackdropStyle)
+    }
+
+    public var tool: AnnotationToolKind {
+        switch geometry {
+        case .rectangle: return .rectangle
+        case .ellipse: return .ellipse
+        case .line: return .line
+        case .arrow: return .arrow
+        case .text: return .text
+        case .redaction(_, let mosaic): return mosaic ? .mosaic : .blur
+        case .stroke(_, let highlighted): return highlighted ? .highlighter : .pen
+        case .step: return .step
+        }
+    }
+
+    public mutating func translate(dx: CGFloat, dy: CGFloat) {
+        func offset(_ point: CGPoint) -> CGPoint { CGPoint(x: point.x + dx, y: point.y + dy) }
+        switch geometry {
+        case .rectangle(let rect, let radius, let filled):
+            geometry = .rectangle(rect: rect.offsetBy(dx: dx, dy: dy), cornerRadius: radius, filled: filled)
+        case .ellipse(let rect, let filled):
+            geometry = .ellipse(rect: rect.offsetBy(dx: dx, dy: dy), filled: filled)
+        case .line(let start, let end):
+            geometry = .line(start: offset(start), end: offset(end))
+        case .arrow(let start, let end):
+            geometry = .arrow(start: offset(start), end: offset(end))
+        case .text(let origin, let content, let fontSize, let backdrop):
+            geometry = .text(origin: offset(origin), content: content, fontSize: fontSize, backdrop: backdrop)
+        case .redaction(let rect, let mosaic):
+            geometry = .redaction(rect: rect.offsetBy(dx: dx, dy: dy), mosaic: mosaic)
+        case .stroke(let points, let highlighted):
+            geometry = .stroke(points: points.map(offset), highlighted: highlighted)
+        case .step(let center, let number):
+            geometry = .step(center: offset(center), number: number)
+        }
+    }
+
+    public var strokeDisplayWidth: CGFloat {
+        tool == .highlighter ? lineWidth * 4 : lineWidth
+    }
+
+    public var stepRadius: CGFloat { max(10, lineWidth * 3) }
+
+    public var pointBounds: CGRect {
+        switch geometry {
+        case .step(let center, _):
+            return CGRect(x: center.x, y: center.y, width: 0, height: 0)
+                .insetBy(dx: -stepRadius, dy: -stepRadius)
+        case .stroke(let points, _):
+            var rect = CGRect.null
+            for point in points { rect = rect.union(CGRect(origin: point, size: .zero)) }
+            let inset = strokeDisplayWidth / 2
+            return rect.insetBy(dx: -inset, dy: -inset)
+        default:
+            return .null
+        }
     }
 
     public let id: UUID

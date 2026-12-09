@@ -35,6 +35,7 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     private let mediaQueue = DispatchQueue(label: "com.snipzl.recorder.media", qos: .userInitiated)
     private let audioMixer = AudioSampleMixer(sampleRate: 48_000)
+    private let microphoneTrackMixer = AudioSampleMixer(sampleRate: 48_000)
 
     private var stream: SCStream?
     private var currentStreamConfig: SCStreamConfiguration?
@@ -42,6 +43,7 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private var microphoneTrackInput: AVAssetWriterInput?
     private var diskMonitorTimer: DispatchSourceTimer?
     private var audioDisconnectObserver: NSObjectProtocol?
     private var activeMicDeviceID: String?
@@ -261,6 +263,7 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
                 self.videoInput?.markAsFinished()
                 self.audioInput?.markAsFinished()
+                self.microphoneTrackInput?.markAsFinished()
 
                 let finishedURL = self.outputURL
                 nonisolated(unsafe) let finishingWriter = writer
@@ -351,9 +354,20 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
             ]
             let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
             aInput.expectsMediaDataInRealTime = true
-            if writer.canAdd(aInput) {
-                writer.add(aInput)
-                audioInput = aInput
+            guard writer.canAdd(aInput) else {
+                throw ScreenRecorderError.writerSetupFailed("无法创建音频轨道")
+            }
+            writer.add(aInput)
+            audioInput = aInput
+
+            if config.audio.separateAudioTracks && config.audio.captureSystemAudio && config.audio.captureMicrophone {
+                let micInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+                micInput.expectsMediaDataInRealTime = true
+                guard writer.canAdd(micInput) else {
+                    throw ScreenRecorderError.writerSetupFailed("无法创建独立麦克风音轨")
+                }
+                writer.add(micInput)
+                microphoneTrackInput = micInput
             }
         }
 
@@ -365,10 +379,12 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
 
     private func releaseWriterResources() {
         audioMixer.reset()
+        microphoneTrackMixer.reset()
         lastPixelBuffer = nil
         pixelBufferAdaptor = nil
         videoInput = nil
         audioInput = nil
+        microphoneTrackInput = nil
         assetWriter = nil
     }
 
@@ -559,7 +575,10 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     private func handleAudioSample(_ sampleBuffer: CMSampleBuffer, isMicrophone: Bool) {
-        guard hasStartedSession, !isPaused, let audioInput, audioInput.isReadyForMoreMediaData else {
+        let separateTracks = microphoneTrackInput != nil
+        let useMicrophoneTrack = separateTracks && isMicrophone
+        let destination = useMicrophoneTrack ? microphoneTrackInput : audioInput
+        guard hasStartedSession, !isPaused, let destination, destination.isReadyForMoreMediaData else {
             return
         }
 
@@ -572,15 +591,16 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
             return
         }
 
-        let bothEnabled = config.audio.captureSystemAudio && activeMicCaptureEnabled
+        let bothEnabled = !separateTracks && config.audio.captureSystemAudio && activeMicCaptureEnabled
+        let mixer = useMicrophoneTrack ? microphoneTrackMixer : audioMixer
 
-        if let mixed = audioMixer.ingest(
+        if let mixed = mixer.ingest(
             sampleBuffer: sampleBuffer,
             isMicrophone: isMicrophone,
             adjustedPTS: adjustedPTS,
             bothStreamsEnabled: bothEnabled
         ) {
-            audioInput.append(mixed)
+            destination.append(mixed)
         }
     }
 

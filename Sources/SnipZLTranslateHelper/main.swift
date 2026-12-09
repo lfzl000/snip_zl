@@ -1,13 +1,23 @@
+import AppKit
 import Foundation
 import NaturalLanguage
 import SnipZLCore
+import SwiftUI
 import Translation
 
 /// Standalone out-of-process Offline Translation Helper (`com.snipzl.ext.translate`).
 /// Executes macOS native `TranslationSession` in an isolated process and exits on EOF or 15s idle.
 @main
+@MainActor
 struct SnipZLTranslateHelperMain {
-    static func main() async {
+    static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { await serveRequests() }
+        app.run()
+    }
+
+    private static func serveRequests() async {
         let watchdog = makeIdleWatchdog(timeout: ExtensionManager.helperIdleExitSeconds)
 
         while let line = await readLineOffMainThread() {
@@ -92,49 +102,22 @@ struct SnipZLTranslateHelperMain {
 
         switch status {
         case .installed:
-            if #available(macOS 26.0, *) {
-                do {
-                    let session = TranslationSession(installedSource: sourceLang, target: targetLang)
-                    let result = try await session.translate(trimmedText)
-                    return TranslateResponse(
-                        ok: true,
-                        translatedText: result.targetText,
-                        detectedSourceLanguage: detectedID,
-                        resolvedTargetLanguage: resolvedTargetID,
-                        needsLanguagePackDownload: false,
-                        languagePackInstalled: true
-                    )
-                } catch {
-                    return TranslateResponse(
-                        ok: false,
-                        translatedText: "",
-                        detectedSourceLanguage: detectedID,
-                        resolvedTargetLanguage: resolvedTargetID,
-                        needsLanguagePackDownload: false,
-                        languagePackInstalled: true,
-                        error: "系统离线翻译执行失败：\(error.localizedDescription)"
-                    )
-                }
-            } else {
-                // On macOS 15.x the offline language pack IS installed; signal host to run seamless SwiftUI session without download prompt.
-                return TranslateResponse(
-                    ok: false,
-                    translatedText: "",
-                    detectedSourceLanguage: detectedID,
-                    resolvedTargetLanguage: resolvedTargetID,
-                    needsLanguagePackDownload: false,
-                    languagePackInstalled: true
-                )
-            }
+            return await translate(
+                request.segments ?? [trimmedText], sourceID: detectedID, targetID: resolvedTargetID, needsDownload: false
+            )
 
         case .supported:
+            if request.allowLanguagePackDownload == true {
+                return await translate(
+                    request.segments ?? [trimmedText], sourceID: detectedID, targetID: resolvedTargetID, needsDownload: true
+                )
+            }
             return TranslateResponse(
                 ok: false,
                 translatedText: "",
                 detectedSourceLanguage: detectedID,
                 resolvedTargetLanguage: resolvedTargetID,
                 needsLanguagePackDownload: true,
-                languagePackInstalled: false,
                 error: "尚未下载 \(detectedID) → \(resolvedTargetID) 的 macOS 离线语言包"
             )
 
@@ -156,6 +139,48 @@ struct SnipZLTranslateHelperMain {
                 error: "未知语言包状态"
             )
         }
+    }
+
+    private static func translate(_ texts: [String], sourceID: String, targetID: String, needsDownload: Bool) async -> TranslateResponse {
+        let source = Locale.Language(identifier: sourceID)
+        let target = Locale.Language(identifier: targetID)
+        do {
+            let translated: [String]
+            if #available(macOS 26.0, *), !needsDownload {
+                let session = TranslationSession(installedSource: source, target: target)
+                translated = try await translateBatch(texts, session: session)
+            } else {
+                translated = try await TranslationWindow().translate(
+                    texts, source: source, target: target, needsDownload: needsDownload
+                )
+            }
+            return TranslateResponse(
+                ok: true, translatedText: translated.joined(separator: "\n"), detectedSourceLanguage: sourceID,
+                resolvedTargetLanguage: targetID, languagePackInstalled: true, translatedSegments: translated
+            )
+        } catch {
+            return TranslateResponse(
+                ok: false, translatedText: "", detectedSourceLanguage: sourceID, resolvedTargetLanguage: targetID,
+                needsLanguagePackDownload: needsDownload, error: "离线翻译失败：\(error.localizedDescription)"
+            )
+        }
+    }
+
+    fileprivate nonisolated static func translateBatch(_ texts: [String], session: sending TranslationSession) async throws -> [String] {
+        if texts.count == 1, let text = texts.first {
+            return [try await session.translate(text).targetText]
+        }
+        let requests = texts.enumerated().map { index, text in
+            TranslationSession.Request(sourceText: text, clientIdentifier: String(index))
+        }
+        let responses = try await session.translations(from: requests)
+        var indexed: [String: String] = [:]
+        for response in responses {
+            if let id = response.clientIdentifier { indexed[id] = response.targetText }
+        }
+        let translated = texts.indices.compactMap { indexed[String($0)] }
+        guard translated.count == texts.count else { throw CocoaError(.coderReadCorrupt) }
+        return translated
     }
 
     private static func detectLanguageID(for text: String) -> String {
@@ -182,5 +207,68 @@ struct SnipZLTranslateHelperMain {
         let baseA = a.split(separator: "-").first?.lowercased() ?? a.lowercased()
         let baseB = b.split(separator: "-").first?.lowercased() ?? b.lowercased()
         return baseA == baseB
+    }
+}
+
+/// macOS 15 vends TranslationSession from a mounted SwiftUI view.
+@MainActor
+private final class TranslationWindow: NSObject, NSWindowDelegate {
+    private var continuation: CheckedContinuation<[String], any Error>?
+
+    func translate(
+        _ texts: [String], source: Locale.Language, target: Locale.Language, needsDownload: Bool
+    ) async throws -> [String] {
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 100),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        window.title = "SnipZL 离线翻译"
+        window.level = .floating
+        window.center()
+
+        defer {
+            window.delegate = nil
+            window.close()
+            window.contentView = nil
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            self.continuation = continuation
+            window.contentView = NSHostingView(rootView:
+                ProgressView("正在准备离线语言包")
+                    .padding(24)
+                    .translationTask(source: source, target: target) { [weak self] session in
+                        nonisolated(unsafe) let session = session
+                        do {
+                            if needsDownload { try await session.prepareTranslation() }
+                            let translated = try await SnipZLTranslateHelperMain.translateBatch(texts, session: session)
+                            self?.finish(.success(translated))
+                        } catch {
+                            self?.finish(.failure(error))
+                        }
+                    }
+            )
+            if needsDownload {
+                NSApp.activate(ignoringOtherApps: true)
+                window.makeKeyAndOrderFront(nil)
+            } else {
+                window.alphaValue = 0
+                window.ignoresMouseEvents = true
+                window.orderFrontRegardless()
+            }
+        }
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        finish(.failure(CocoaError(.userCancelled)))
+    }
+
+    private func finish(_ result: Result<[String], any Error>) {
+        let waiting = continuation
+        continuation = nil
+        waiting?.resume(with: result)
     }
 }

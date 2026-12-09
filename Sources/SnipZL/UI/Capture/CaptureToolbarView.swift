@@ -1,6 +1,14 @@
 import AppKit
 import SnipZLCore
 
+private final class ToolbarTooltipLabel: NSTextField {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+private final class ToolbarDownloadBadge: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
 /// Compact native frosted floating toolbar for screenshot annotations and export actions.
 @MainActor
 final class CaptureToolbarView: NSView {
@@ -18,6 +26,7 @@ final class CaptureToolbarView: NSView {
         let onScrollCapture: (() -> Void)?
         let onOCR: (() -> Void)?
         let onTranslate: (() -> Void)?
+        let onPin: () -> Void
         let onCancel: () -> Void
         let onSave: () -> Void
         let onCopy: () -> Void
@@ -65,8 +74,86 @@ final class CaptureToolbarView: NSView {
     private var activeCornerRadius: CGFloat = 0.0
     private var activeBackdrop: TextBackdropStyle = .shadow
     private var showsStyleStrip: Bool = false
+    private var toolControls: [NSControl] = []
+    private var hoverTrackingArea: NSTrackingArea?
+    private weak var hoveredControl: NSControl?
+    private var tooltipTask: Task<Void, Never>?
+    private var tooltipLabel: ToolbarTooltipLabel?
 
     override var isFlipped: Bool { true }
+
+    override var isHidden: Bool {
+        didSet { if isHidden { dismissTooltip() } }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let hoverTrackingArea { removeTrackingArea(hoverTrackingArea) }
+        let area = NSTrackingArea(
+            rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+            owner: self, userInfo: nil
+        )
+        addTrackingArea(area)
+        hoverTrackingArea = area
+    }
+
+    override func viewWillMove(toSuperview newSuperview: NSView?) {
+        dismissTooltip()
+        super.viewWillMove(toSuperview: newSuperview)
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil { dismissTooltip() }
+        super.viewWillMove(toWindow: newWindow)
+    }
+
+    override func mouseEntered(with event: NSEvent) { trackTooltip(at: event.locationInWindow) }
+    override func mouseMoved(with event: NSEvent) { trackTooltip(at: event.locationInWindow) }
+    override func mouseExited(with event: NSEvent) { dismissTooltip() }
+
+    private func trackTooltip(at windowPoint: CGPoint) {
+        let target = toolControls.first { control in
+            !control.isHiddenOrHasHiddenAncestor && control.bounds.contains(control.convert(windowPoint, from: nil))
+        }
+        guard target != hoveredControl else { return }
+        dismissTooltip()
+        guard let target else { return }
+        hoveredControl = target
+        tooltipTask = Task { @MainActor [weak self, weak target] in
+            do { try await Task.sleep(for: .milliseconds(350)) } catch { return }
+            guard let self, let target, self.hoveredControl === target,
+                  !target.isHiddenOrHasHiddenAncestor,
+                  let host = self.superview, let name = target.accessibilityHelp(), !name.isEmpty else { return }
+
+            let label = ToolbarTooltipLabel(labelWithString: name)
+            label.font = .systemFont(ofSize: 12, weight: .medium)
+            label.textColor = .white
+            label.alignment = .center
+            label.drawsBackground = true
+            label.backgroundColor = NSColor(white: 0.10, alpha: 0.96)
+            label.wantsLayer = true
+            label.layer?.cornerRadius = 6
+            label.layer?.masksToBounds = true
+            let size = CGSize(width: label.fittingSize.width + 16, height: label.fittingSize.height + 8)
+            let button = target.convert(target.bounds, to: host)
+            let x = min(max(host.bounds.minX + 4, button.midX - size.width / 2),
+                        max(host.bounds.minX + 4, host.bounds.maxX - size.width - 4))
+            let above = host.isFlipped ? button.minY - size.height - 6 : button.maxY + 6
+            let below = host.isFlipped ? button.maxY + 6 : button.minY - size.height - 6
+            let y = above >= host.bounds.minY && above + size.height <= host.bounds.maxY ? above : below
+            label.frame = CGRect(x: x, y: y, width: size.width, height: size.height)
+            host.addSubview(label, positioned: .above, relativeTo: self)
+            self.tooltipLabel = label
+        }
+    }
+
+    private func dismissTooltip() {
+        tooltipTask?.cancel()
+        tooltipTask = nil
+        tooltipLabel?.removeFromSuperview()
+        tooltipLabel = nil
+        hoveredControl = nil
+    }
 
     init(callbacks: Callbacks) {
         self.callbacks = callbacks
@@ -102,15 +189,15 @@ final class CaptureToolbarView: NSView {
     ) {
         ocrButton?.isHidden = !ocrEnabled
         ocrDownloadBadge?.isHidden = ocrInstalled || !ocrEnabled
-        ocrButton?.toolTip = ocrInstalled
+        ocrButton?.setAccessibilityHelp(ocrInstalled
             ? "文字提取 OCR"
-            : "文字提取 OCR（未安装，点击按需下载）"
+            : "文字提取 OCR（未安装，点击按需下载）")
 
         translateButton?.isHidden = !translateEnabled
         translateDownloadBadge?.isHidden = translateInstalled || !translateEnabled
-        translateButton?.toolTip = translateInstalled
+        translateButton?.setAccessibilityHelp(translateInstalled
             ? "截图翻译"
-            : "截图翻译（未安装，点击按需下载）"
+            : "截图翻译（未安装，点击按需下载）")
 
         relayout()
     }
@@ -181,7 +268,7 @@ final class CaptureToolbarView: NSView {
 
         fillToggleButton.isHidden = !isShapeMode
         fillToggleButton.contentTintColor = filled ? .controlAccentColor : NSColor(white: 0.85, alpha: 1)
-        fillToggleButton.toolTip = filled ? "半透明填充（点击切为空心）" : "空心描边（点击切为半透明填充）"
+        fillToggleButton.setAccessibilityHelp(filled ? "半透明填充（点击切为空心）" : "空心描边（点击切为半透明填充）")
 
         cornerRadiusButton.isHidden = !isRectMode
         let isRounded = cornerRadius > 0.5
@@ -190,7 +277,7 @@ final class CaptureToolbarView: NSView {
             accessibilityDescription: "圆角切换"
         )
         cornerRadiusButton.contentTintColor = isRounded ? .controlAccentColor : NSColor(white: 0.85, alpha: 1)
-        cornerRadiusButton.toolTip = isRounded ? "圆角矩形（点击切为直角）" : "直角矩形（点击切为圆角）"
+        cornerRadiusButton.setAccessibilityHelp(isRounded ? "圆角矩形（点击切为直角）" : "直角矩形（点击切为圆角）")
 
         backdropSegmented.isHidden = !isTextMode
         switch backdrop {
@@ -204,6 +291,7 @@ final class CaptureToolbarView: NSView {
         let labels = isTextMode ? ["小", "中", "大"] : ["细", "中", "粗"]
         for (idx, btn) in sizeButtons.enumerated() where idx < currentSizes.count {
             btn.title = labels[idx]
+            btn.setAccessibilityHelp(isTextMode ? "字号 \(Int(currentSizes[idx])) pt" : "线宽 \(Int(currentSizes[idx])) pt")
             let isSelected = abs(currentSizes[idx] - activeVal) < 1.1
             btn.layer?.backgroundColor = isSelected
                 ? NSColor.controlAccentColor.cgColor
@@ -243,16 +331,21 @@ final class CaptureToolbarView: NSView {
             (.ellipse, "circle", "圆形 (2 / O)"),
             (.line, "line.diagonal", "直线 (3 / L)"),
             (.arrow, "arrow.up.right", "箭头 (4 / A)"),
-            (.text, "textformat", "文字 (5 / T)")
+            (.text, "textformat", "文字 (5 / T)"),
+            (.mosaic, "square.grid.3x3.fill", "马赛克 (6)"),
+            (.blur, "drop", "高斯模糊 (7)"),
+            (.pen, "pencil", "自由画笔 (8)"),
+            (.highlighter, "highlighter", "荧光笔 (9)"),
+            (.step, "1.circle", "步骤编号 (0)")
         ]
 
         for (kind, symbol, tip) in tools {
             let btn = makeIconButton(
                 symbol: symbol,
                 tooltip: tip,
-                tag: tools.firstIndex(where: { $0.0 == kind }) ?? 0,
                 action: #selector(handleToolClick(_:))
             )
+            btn.identifier = NSUserInterfaceItemIdentifier(kind.rawValue)
             toolButtons[kind] = btn
             stack.addArrangedSubview(btn)
         }
@@ -305,6 +398,7 @@ final class CaptureToolbarView: NSView {
         copyBtn.contentTintColor = .white
         copyBtn.layer?.backgroundColor = NSColor.systemGreen.cgColor
 
+        stack.addArrangedSubview(makeIconButton(symbol: "pin", tooltip: "贴图置顶", action: #selector(handlePin)))
         stack.addArrangedSubview(cancelBtn)
         stack.addArrangedSubview(saveBtn)
         stack.addArrangedSubview(copyBtn)
@@ -347,7 +441,8 @@ final class CaptureToolbarView: NSView {
             ).cgColor
             btn.layer?.borderColor = NSColor(white: 1, alpha: 0.25).cgColor
             btn.layer?.borderWidth = 1.0
-            btn.toolTip = entry.1
+            btn.setAccessibilityHelp(entry.1)
+            toolControls.append(btn)
             btn.tag = idx
             btn.target = self
             btn.action = #selector(handleColorClick(_:))
@@ -372,7 +467,8 @@ final class CaptureToolbarView: NSView {
         customColorButton.layer?.borderColor = NSColor(white: 1, alpha: 0.28).cgColor
         customColorButton.layer?.borderWidth = 1.0
         customColorButton.contentTintColor = .white
-        customColorButton.toolTip = "自定义颜色色盘…"
+        customColorButton.setAccessibilityHelp("自定义颜色")
+        toolControls.append(customColorButton)
         customColorButton.target = self
         customColorButton.action = #selector(handleCustomColorClick)
         customColorButton.translatesAutoresizingMaskIntoConstraints = false
@@ -400,6 +496,7 @@ final class CaptureToolbarView: NSView {
                 btn.heightAnchor.constraint(equalToConstant: 22)
             ])
             sizeButtons.append(btn)
+            toolControls.append(btn)
             stack.addArrangedSubview(btn)
         }
 
@@ -427,6 +524,8 @@ final class CaptureToolbarView: NSView {
             action: #selector(handleBackdropChange(_:))
         )
         backdropSegmented.controlSize = .small
+        backdropSegmented.setAccessibilityHelp("文字背景")
+        toolControls.append(backdropSegmented)
         backdropSegmented.selectedSegment = 1
         stack.addArrangedSubview(backdropSegmented)
 
@@ -446,7 +545,7 @@ final class CaptureToolbarView: NSView {
         action: Selector
     ) -> (NSButton, NSImageView) {
         let btn = makeIconButton(symbol: symbol, tooltip: tooltip, action: action)
-        let badge = NSImageView()
+        let badge = ToolbarDownloadBadge()
         badge.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "需下载")
         badge.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
         badge.contentTintColor = .systemCyan
@@ -495,7 +594,8 @@ final class CaptureToolbarView: NSView {
         btn.wantsLayer = true
         btn.layer?.cornerRadius = 6
         btn.contentTintColor = NSColor(white: 0.92, alpha: 1)
-        btn.toolTip = tooltip
+        btn.setAccessibilityHelp(tooltip)
+        toolControls.append(btn)
         btn.tag = tag
         btn.target = self
         btn.action = action
@@ -522,9 +622,7 @@ final class CaptureToolbarView: NSView {
     // MARK: - Actions
 
     @objc private func handleToolClick(_ sender: NSButton) {
-        let order: [AnnotationToolKind] = [.rectangle, .ellipse, .line, .arrow, .text]
-        guard sender.tag >= 0, sender.tag < order.count else { return }
-        let clicked = order[sender.tag]
+        guard let clicked = sender.identifier.flatMap({ AnnotationToolKind(rawValue: $0.rawValue) }) else { return }
         callbacks.onSelectTool(clicked == activeTool ? .select : clicked)
     }
 
@@ -562,6 +660,7 @@ final class CaptureToolbarView: NSView {
     @objc private func handleUndo() { callbacks.onUndo() }
     @objc private func handleRedo() { callbacks.onRedo() }
     @objc private func handleScrollCapture() { callbacks.onScrollCapture?() }
+    @objc private func handlePin() { callbacks.onPin() }
     @objc private func handleOCR() { callbacks.onOCR?() }
     @objc private func handleTranslate() { callbacks.onTranslate?() }
     @objc private func handleCancel() { callbacks.onCancel() }

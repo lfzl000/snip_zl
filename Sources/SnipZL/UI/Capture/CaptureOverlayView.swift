@@ -44,8 +44,11 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     }
 
     struct Delegate {
+        let onPointerOverDisplay: (CGDirectDisplayID) -> Void
         let onDidStartSelectionOnThisDisplay: (CGDirectDisplayID) -> Void
+        let onSelectScrollMode: (Bool) -> Void
         let onStartScrollCapture: (DisplayCaptureSnapshot, CGRect) -> Void
+        let onPinImage: (CGImage) -> Void
         let onOCRImage: (CGImage) -> Void
         let onTranslateImage: (CGImage) -> Void
         let onCopyImage: (CGImage, WindowShadowExportContext?) -> Void
@@ -80,11 +83,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     let snapshot: DisplayCaptureSnapshot
     private let settings: AppSettings
     private let extensionManager: ExtensionManager
-    private let instantAction: InstantAction
+    private var instantAction: InstantAction
+    private let isScrollResult: Bool
     private let delegate: Delegate
 
     private let annotationStore = AnnotationStore()
     private var toolbarView: CaptureToolbarView!
+    private var captureModeControl: CaptureModeControl?
+    private var isCaptureModeControlActive = false
+    private weak var toolbarHost: NSView?
     private var activeTextEditor: IMETextAnnotationView?
     private var editingTextItemID: UUID?
     private var editingTextOrigin: CGPoint = .zero
@@ -114,6 +121,11 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         settings.includeWindowShadow != isOptionKeyPressed
     }
 
+    var isWaitingForSelection: Bool {
+        guard selectionRect == nil, case .none = dragMode else { return false }
+        return true
+    }
+
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
 
@@ -122,17 +134,69 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         settings: AppSettings,
         extensionManager: ExtensionManager,
         instantAction: InstantAction = .none,
+        isScrollResult: Bool = false,
         delegate: Delegate
     ) {
         self.snapshot = snapshot
         self.settings = settings
         self.extensionManager = extensionManager
         self.instantAction = instantAction
+        self.isScrollResult = isScrollResult
         self.delegate = delegate
         super.init(frame: CGRect(origin: .zero, size: snapshot.displayBoundsCG.size))
-        wantsLayer = true
+        wantsLayer = !isScrollResult
         loadPersistedStyle(for: .rectangle)
         setupToolbar()
+        if isScrollResult {
+            selectionRect = bounds
+        } else if instantAction == .none || instantAction == .manualScroll {
+            let control = CaptureModeControl(isScrolling: instantAction == .manualScroll) { [weak self] isScrolling in
+                self?.delegate.onSelectScrollMode(isScrolling)
+            }
+            control.isHidden = true
+            captureModeControl = control
+            addSubview(control)
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        if let control = captureModeControl {
+            control.frame.origin = CGPoint(
+                x: bounds.midX - control.frame.width / 2,
+                y: max(40, snapshot.screen.safeAreaInsets.top + 12)
+            )
+        }
+    }
+
+    func setScrollMode(_ enabled: Bool) {
+        guard let captureModeControl else { return }
+        instantAction = enabled ? .manualScroll : .none
+        captureModeControl.setScrollMode(enabled)
+    }
+
+    func setCaptureModeControlActive(_ active: Bool) {
+        isCaptureModeControlActive = active
+        updateCaptureModeControlVisibility()
+    }
+
+    private func updateCaptureModeControlVisibility() {
+        captureModeControl?.isHidden = !isCaptureModeControlActive || !isWaitingForSelection
+    }
+
+    func attachToolbar(to host: NSView) {
+        toolbarView.removeFromSuperview()
+        toolbarHost = host
+        host.addSubview(toolbarView)
+        refreshToolbar()
+    }
+
+    func layoutResultToolbar() {
+        guard let host = toolbarHost else { return }
+        let size = toolbarView.preferredSize
+        toolbarView.frame = CGRect(x: max(8, host.bounds.midX - size.width / 2),
+                                   y: host.bounds.maxY - size.height - 14,
+                                   width: size.width, height: size.height)
     }
 
     @available(*, unavailable)
@@ -174,7 +238,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         draftAnnotation = nil
         annotationStore.clear()
         activeTool = .select
-        toolbarView.isHidden = true
+        refreshToolbar()
         needsDisplay = true
     }
 
@@ -227,7 +291,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 onRedo: { [weak self] in
                     self?.performRedo()
                 },
-                onScrollCapture: { [weak self] in
+                onScrollCapture: isScrollResult ? nil : { [weak self] in
                     self?.triggerScrollCapture()
                 },
                 onOCR: { [weak self] in
@@ -235,6 +299,11 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 },
                 onTranslate: { [weak self] in
                     self?.exportForTranslate()
+                },
+                onPin: { [weak self] in
+                    guard let self else { return }
+                    self.commitInlineTextEditorIfNeeded()
+                    if let image = self.renderFinalImage() { self.delegate.onPinImage(image) }
                 },
                 onCancel: { [weak self] in
                     self?.delegate.onCancelSession()
@@ -258,20 +327,13 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     }
 
     private func refreshToolbar() {
+        updateCaptureModeControlVisibility()
         guard let sel = selectionRect else {
             toolbarView.isHidden = true
             return
         }
 
-        let selectedKind: AnnotationToolKind? = annotationStore.selectedItem.map { item in
-            switch item.geometry {
-            case .rectangle: return .rectangle
-            case .ellipse: return .ellipse
-            case .line: return .line
-            case .arrow: return .arrow
-            case .text: return .text
-            }
-        }
+        let selectedKind = annotationStore.selectedItem?.tool
 
         toolbarView.updateExtensionBadges(
             ocrInstalled: extensionManager.isInstalled(.ocr),
@@ -292,6 +354,12 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             canUndo: annotationStore.canUndo,
             canRedo: annotationStore.canRedo
         )
+
+        if toolbarHost != nil {
+            layoutResultToolbar()
+            toolbarView.isHidden = false
+            return
+        }
 
         let size = toolbarView.preferredSize
         let margin: CGFloat = 10
@@ -350,14 +418,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 annotations: annotationStore.items,
                 in: ctx,
                 selectedID: annotationStore.selectedID,
-                drawSelectionHandles: activeTextEditor == nil
+                drawSelectionHandles: activeTextEditor == nil,
+                sourceImage: image, sourceSize: bounds.size
             )
             if let draft = draftAnnotation {
-                AnnotationRenderer.draw(item: draft, in: ctx)
+                AnnotationRenderer.draw(item: draft, in: ctx, sourceImage: image, sourceSize: bounds.size)
             }
             ctx.restoreGState()
 
-            drawSelectionChrome(sel, in: ctx)
+            if !isScrollResult { drawSelectionChrome(sel, in: ctx) }
         } else if isMouseInside, let hoverRect = activeHighlightRect {
             drawHoverWindowChrome(hoverRect, window: hoveredWindow, in: ctx)
         }
@@ -627,6 +696,13 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func updateHover(at pt: CGPoint) {
         mouseLocation = pt
+        if captureModeControl != nil, isWaitingForSelection {
+            delegate.onPointerOverDisplay(snapshot.displayID)
+        }
+        if let control = captureModeControl, !control.isHidden, control.frame.contains(pt) {
+            NSCursor.arrow.set()
+            return
+        }
         if selectionRect == nil {
             hoveredWindow = snapshot.localWindows.first(where: { $0.frame.contains(pt) })
             NSCursor.crosshair.set()
@@ -641,9 +717,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         mouseLocation = pt
 
         // Let toolbar subview handle its own clicks
-        if !toolbarView.isHidden, toolbarView.frame.contains(pt) {
-            return
-        }
+        if toolbarHost == nil, !toolbarView.isHidden, toolbarView.frame.contains(pt) { return }
 
         // If inline text editor is active and click is outside it, commit text first
         if let editor = activeTextEditor {
@@ -659,6 +733,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         guard let sel = selectionRect else {
             delegate.onDidStartSelectionOnThisDisplay(snapshot.displayID)
             dragMode = .pendingBoxOrWindowClick(start: pt, hoveredWindow: hoveredWindow)
+            updateCaptureModeControlVisibility()
             return
         }
 
@@ -700,6 +775,17 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             return
         }
 
+        if activeTool == .step && sel.contains(pt) {
+            annotationStore.selectedID = nil
+            annotationStore.add(AnnotationItem(
+                geometry: .step(center: pt, number: annotationStore.nextStepNumber),
+                color: activeColor, lineWidth: activeStrokeWidth
+            ))
+            refreshToolbar()
+            needsDisplay = true
+            return
+        }
+
         // Case 5: Active shape/line/arrow drawing tool
         if activeTool != .select && sel.contains(pt) {
             annotationStore.selectedID = nil
@@ -710,7 +796,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         }
 
         // Case 6: Check selection box resize handles
-        if let resizeHandle = hitTestSelectionHandle(at: pt, in: sel) {
+        if !isScrollResult, let resizeHandle = hitTestSelectionHandle(at: pt, in: sel) {
             selectedWindowCandidate = nil
             toolbarView.isHidden = true
             dragMode = .resizingSelection(handle: resizeHandle, initialRect: sel)
@@ -729,7 +815,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         }
 
         // Case 8: Drag inside selection moves the entire selection rectangle
-        if sel.contains(pt) {
+        if !isScrollResult, sel.contains(pt) {
             selectedWindowCandidate = nil
             annotationStore.selectedID = nil
             toolbarView.isHidden = true
@@ -834,14 +920,19 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             commitInlineTextEditorIfNeeded()
             return
         }
-        if selectionRect != nil {
+        if selectionRect != nil, !isScrollResult {
             clearSelectionForInactiveDisplay()
+            delegate.onPointerOverDisplay(snapshot.displayID)
         } else {
             delegate.onCancelSession()
         }
     }
 
     override func scrollWheel(with event: NSEvent) {
+        if isScrollResult {
+            enclosingScrollView?.scrollWheel(with: event)
+            return
+        }
         guard selectionRect != nil, activeTool != .select, activeTextEditor == nil else {
             return
         }
@@ -931,7 +1022,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         }
 
         // Arrow keys -> Nudge (1pt / Shift 10pt) or Resize (Option 1pt) selection
-        if handleArrowKeyNudge(event: event, mods: mods) {
+        if !isScrollResult, handleArrowKeyNudge(event: event, mods: mods) {
             return
         }
 
@@ -943,6 +1034,11 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             case "3", "l": selectTool(.line)
             case "4", "a": selectTool(.arrow)
             case "5", "t": selectTool(.text)
+            case "6": selectTool(.mosaic)
+            case "7": selectTool(.blur)
+            case "8": selectTool(.pen)
+            case "9": selectTool(.highlighter)
+            case "0": selectTool(.step)
             default: break
             }
         }
@@ -1341,6 +1437,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     }
 
     private func exportForOCR() {
+        commitInlineTextEditorIfNeeded()
         guard let rendered = renderFinalImage() else {
             delegate.onCancelSession()
             return
@@ -1349,6 +1446,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     }
 
     private func exportForTranslate() {
+        commitInlineTextEditorIfNeeded()
         guard let rendered = renderFinalImage() else {
             delegate.onCancelSession()
             return
@@ -1426,7 +1524,18 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 color: activeColor,
                 lineWidth: activeStrokeWidth
             )
-        case .select, .text:
+        case .mosaic, .blur:
+            return AnnotationItem(geometry: .redaction(rect: makeSelectionRect(from: start, to: current, lockSquare: shiftHeld), mosaic: tool == .mosaic),
+                                  color: activeColor, lineWidth: activeStrokeWidth)
+        case .pen, .highlighter:
+            var points = [start]
+            if let draftAnnotation, case .stroke(let existing, _) = draftAnnotation.geometry {
+                points = existing
+            }
+            if points.last != current { points.append(current) }
+            return AnnotationItem(geometry: .stroke(points: points, highlighted: tool == .highlighter),
+                                  color: activeColor, lineWidth: activeStrokeWidth)
+        case .select, .text, .step:
             return AnnotationItem(geometry: .line(start: start, end: current), color: activeColor, lineWidth: activeStrokeWidth)
         }
     }
@@ -1437,6 +1546,12 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             return r.width >= 3 || r.height >= 3
         case .line(let a, let b), .arrow(let a, let b):
             return hypot(b.x - a.x, b.y - a.y) >= 4
+        case .redaction(let rect, _):
+            return rect.width >= 3 && rect.height >= 3
+        case .stroke(let points, _):
+            return points.count > 1
+        case .step:
+            return true
         case .text(_, let content, _, _):
             return !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
@@ -1503,7 +1618,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     }
 
     private func updateCursorForSelection(at pt: CGPoint) {
-        if !toolbarView.isHidden, toolbarView.frame.contains(pt) {
+        if toolbarHost == nil, !toolbarView.isHidden, toolbarView.frame.contains(pt) {
             NSCursor.arrow.set()
             return
         }
@@ -1516,7 +1631,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 NSCursor.crosshair.set()
                 return
             }
-            if let handle = hitTestSelectionHandle(at: pt, in: sel) {
+            if !isScrollResult, let handle = hitTestSelectionHandle(at: pt, in: sel) {
                 switch handle {
                 case .left, .right: NSCursor.resizeLeftRight.set()
                 case .top, .bottom: NSCursor.resizeUpDown.set()
@@ -1524,7 +1639,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 }
                 return
             }
-            if sel.contains(pt) {
+            if !isScrollResult, sel.contains(pt) {
                 NSCursor.openHand.set()
                 return
             }

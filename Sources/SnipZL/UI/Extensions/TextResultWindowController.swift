@@ -1,11 +1,12 @@
 import AppKit
 import SnipZLCore
 import SwiftUI
-import Translation
+import UniformTypeIdentifiers
 
 /// Coordinates on-demand extension installation (native download progress card) + out-of-process OCR & Offline Translation workflows.
 @MainActor
 final class ExtensionWorkflowCoordinator {
+    private static let minimumExtensionVersion = "0.2.1"
     private let settings: AppSettings
     private let extensionManager: ExtensionManager
     var onRequestRecapture: ((Bool) -> Void)?
@@ -18,61 +19,44 @@ final class ExtensionWorkflowCoordinator {
         self.extensionManager = extensionManager
     }
 
-    /// Resolves local dev manifest fallback if running from `build/SnipZL.app` before GitHub Releases are published.
-    static func localDevManifestURLString() -> String? {
-        let bundleDir = Bundle.main.bundleURL.deletingLastPathComponent()
-        let sibling = bundleDir.appendingPathComponent("extensions/extensions-manifest.json")
-        if FileManager.default.fileExists(atPath: sibling.path) {
-            return sibling.absoluteString
+    static func manifestSource(configuredURL: String) throws -> String {
+        let configured = configuredURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !configured.isEmpty { return configured }
+
+        let manifest = Bundle.main.bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("extensions/extensions-manifest.json")
+        guard FileManager.default.fileExists(atPath: manifest.path) else {
+            throw ExtensionManagerError.downloadFailed("找不到随附的扩展。请将发布包中的 extensions 文件夹放在 SnipZL.app 旁边，或在设置中填写扩展清单地址。")
         }
-        let cwdManifest = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
-            .appendingPathComponent("build/extensions/extensions-manifest.json")
-        if FileManager.default.fileExists(atPath: cwdManifest.path) {
-            return cwdManifest.absoluteString
-        }
-        return nil
+        return manifest.absoluteString
     }
 
-    func fetchManifestWithFallback() async throws -> (manifest: ExtensionManifest, sourceURL: String) {
-        do {
-            let m = try await extensionManager.fetchManifest(from: settings.extensionManifestURL)
-            return (m, settings.extensionManifestURL)
-        } catch {
-            if let local = Self.localDevManifestURLString() {
-                let m = try await extensionManager.fetchManifest(from: local)
-                return (m, local)
-            }
-            throw error
-        }
+    func fetchManifest() async throws -> (manifest: ExtensionManifest, sourceURL: String) {
+        let source = try Self.manifestSource(configuredURL: settings.extensionManifestURL)
+        return (try await extensionManager.fetchManifest(from: source), source)
     }
 
-    func downloadWithFallback(
+    func downloadExtension(
         _ extID: ExtensionID,
         forceRefreshManifest: Bool = false
     ) async throws -> InstalledExtensionMetadata {
-        do {
-            return try await extensionManager.downloadAndInstall(
-                extID,
-                manifestURLString: settings.extensionManifestURL,
-                forceRefreshManifest: forceRefreshManifest
-            )
-        } catch ExtensionManagerError.downloadCancelled {
-            throw ExtensionManagerError.downloadCancelled
-        } catch {
-            if let localManifest = Self.localDevManifestURLString() {
-                return try await extensionManager.downloadAndInstall(
-                    extID,
-                    manifestURLString: localManifest,
-                    forceRefreshManifest: forceRefreshManifest
-                )
-            }
-            throw error
-        }
+        let source = try Self.manifestSource(configuredURL: settings.extensionManifestURL)
+        return try await extensionManager.downloadAndInstall(
+            extID,
+            manifestURLString: source,
+            forceRefreshManifest: forceRefreshManifest,
+            minimumExtensionVersion: Self.minimumExtensionVersion
+        )
+    }
+
+    func needsInstallation(_ id: ExtensionID) -> Bool {
+        guard let installed = extensionManager.state(for: id).installedMetadata else { return true }
+        return ExtensionManager.compareVersions(installed.version, Self.minimumExtensionVersion) == .orderedAscending
     }
 
     /// Ensures required extension(s) are installed via a native on-demand download card with live progress, speed, cancel, and retry.
     func ensureExtensionsInstalled(_ required: [ExtensionID]) async -> Bool {
-        let missing = required.filter { !extensionManager.isInstalled($0) }
+        let missing = required.filter { needsInstallation($0) }
         guard !missing.isEmpty else { return true }
 
         return await withCheckedContinuation { continuation in
@@ -97,8 +81,12 @@ final class ExtensionWorkflowCoordinator {
         }
     }
 
+    func requiredExtensions(autoTranslate: Bool) -> [ExtensionID] {
+        autoTranslate && settings.translationProvider == .offline ? [.ocr, .translate] : [.ocr]
+    }
+
     func runOCR(on cgImage: CGImage, autoTranslate: Bool) {
-        let required: [ExtensionID] = autoTranslate ? [.ocr, .translate] : [.ocr]
+        let required = requiredExtensions(autoTranslate: autoTranslate)
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -167,7 +155,7 @@ private final class ExtensionDownloadCardModel: ObservableObject {
         self.settings = settings
         self.extensionManager = extensionManager
         self.coordinator = coordinator
-        self.sourceDisplayURL = settings.extensionManifestURL
+        self.sourceDisplayURL = settings.extensionManifestURL.isEmpty ? "随附扩展" : settings.extensionManifestURL
     }
 
     func loadManifestMetadata() {
@@ -175,13 +163,16 @@ private final class ExtensionDownloadCardModel: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.isLoadingManifest = false }
-            if let (manifest, source) = try? await self.coordinator.fetchManifestWithFallback() {
+            do {
+                let (manifest, source) = try await self.coordinator.fetchManifest()
                 self.sourceDisplayURL = source
                 var map: [ExtensionID: ExtensionManifestEntry] = [:]
                 for entry in manifest.modules {
                     map[entry.id] = entry
                 }
                 self.manifestEntries = map
+            } catch {
+                if !self.isDownloading { self.errorMessage = error.localizedDescription }
             }
         }
     }
@@ -206,10 +197,11 @@ private final class ExtensionDownloadCardModel: ObservableObject {
                 self.activeModuleID = nil
             }
             for extID in self.missingExtensions {
-                if self.extensionManager.isInstalled(extID) { continue }
+                guard !Task.isCancelled else { return }
+                if !self.coordinator.needsInstallation(extID) { continue }
                 self.activeModuleID = extID
                 do {
-                    _ = try await self.coordinator.downloadWithFallback(extID, forceRefreshManifest: false)
+                    _ = try await self.coordinator.downloadExtension(extID, forceRefreshManifest: false)
                 } catch ExtensionManagerError.downloadCancelled {
                     self.errorMessage = "下载已取消，可点击「重试下载」继续。"
                     return
@@ -228,8 +220,6 @@ private final class ExtensionDownloadCardModel: ObservableObject {
         for extID in missingExtensions {
             extensionManager.cancelDownload(for: extID)
         }
-        isDownloading = false
-        activeModuleID = nil
     }
 }
 
@@ -246,7 +236,7 @@ private struct ExtensionDownloadCardView: View {
                     .font(.system(size: 28))
                     .foregroundStyle(Color.accentColor)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("按需下载扩展资源")
+                    Text("安装或更新扩展资源")
                         .font(.headline)
                     Text("下载校验完成后将自动继续本次操作，无需重新截图")
                         .font(.caption)
@@ -335,7 +325,7 @@ private struct ExtensionDownloadCardView: View {
                     }
                 }
                 Spacer()
-                Button(model.errorMessage != nil ? "重试下载" : "立即下载并启用") {
+                Button(model.errorMessage != nil ? "重试" : "安装并继续") {
                     model.startDownload(onCompleted: onSucceeded)
                 }
                 .buttonStyle(.borderedProminent)
@@ -430,6 +420,7 @@ private final class TextResultViewModel: ObservableObject {
     @Published var mergedOCRText = ""
     @Published var editableSourceText = ""
     @Published var ocrBlocks: [OCRTextBlock] = []
+    @Published var qrCodes: [String] = []
     @Published var selectedBlockID: Int?
     @Published var previewImage: NSImage?
     @Published var showOriginalOverlayView = false
@@ -439,17 +430,22 @@ private final class TextResultViewModel: ObservableObject {
     @Published var showTranslationSection = false
     @Published var showBilingualView = true
     @Published var translatedText = ""
+    @Published var translationImage: CGImage?
+    @Published var showTranslationImage = false
+    @Published var isRenderingTranslationImage = false
+    @Published var translationEngineLabel = TranslationProvider.offline.displayName
+    private var retryImageTranslation = false
     /// `"auto"` means auto-detect via NaturalLanguage.
     @Published var sourceLanguageSelection: String = "auto"
     @Published var detectedSourceLanguage: String?
     @Published var targetLanguageID: String
     @Published var errorMessage: String?
     @Published var failedExtensionID: ExtensionID?
-    @Published var pendingLanguagePackDownload: (source: String, target: String)?
-    @Published var translationTaskConfig: TranslationSession.Configuration?
-    @Published var translationTaskNonce = UUID()
+    @Published var needsLanguagePackDownload = false
 
     private var sourceCGImage: CGImage?
+    private var activeTranslationHelper: URL?
+    private var translationWindowClosed = false
     private let settings: AppSettings
     private let extensionManager: ExtensionManager
     private unowned let coordinator: ExtensionWorkflowCoordinator
@@ -474,8 +470,13 @@ private final class TextResultViewModel: ObservableObject {
     }
 
     func releaseImageResources() {
+        translationWindowClosed = true
+        if let activeTranslationHelper {
+            ExtensionHelperSessionPool.shared.invalidate(executableURL: activeTranslationHelper)
+        }
         sourceCGImage = nil
         previewImage = nil
+        translationImage = nil
         ocrBlocks.removeAll()
     }
 
@@ -510,7 +511,8 @@ private final class TextResultViewModel: ObservableObject {
                     executableURL: execURL,
                     request: OCRRequest(imagePath: tempURL.path, languages: languages),
                     responseType: OCRResponse.self,
-                    timeoutSeconds: 12
+                    // A cold Vision model compilation can outlast the regular IPC deadline.
+                    timeoutSeconds: 45
                 )
 
                 guard response.ok else {
@@ -522,9 +524,11 @@ private final class TextResultViewModel: ObservableObject {
                 self.rawOCRText = response.rawText
                 self.mergedOCRText = response.mergedText
                 self.ocrBlocks = response.blocks
+                self.qrCodes = response.qrCodes
                 self.editableSourceText = self.useMergedParagraphs ? response.mergedText : response.rawText
 
                 if self.editableSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    guard response.qrCodes.isEmpty else { return }
                     self.noTextDetected = true
                     self.errorMessage = "未在选区内检测到文字，可重新框选包含文字的区域。"
                     return
@@ -557,79 +561,121 @@ private final class TextResultViewModel: ObservableObject {
         Task { await executeTranslation() }
     }
 
-    func executeTranslation() async {
-        let text = editableSourceText.trimmingCharacters(in: .whitespacesAndNewlines)
+    func executeTranslation(allowLanguagePackDownload: Bool = false, overlay: Bool = false) async {
+        guard !isBusyTranslate, !isRenderingTranslationImage, !translationWindowClosed else { return }
+        let original = overlay ? ocrBlocks.map(\.text).joined(separator: "\n") : editableSourceText
+        let text = original.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else {
             errorMessage = "待翻译文本为空"
             return
         }
 
         showTranslationSection = true
+        if !overlay {
+            showTranslationImage = false
+            translationImage = nil
+        }
+        retryImageTranslation = overlay
         errorMessage = nil
         failedExtensionID = nil
-        pendingLanguagePackDownload = nil
-        settings.translateTargetLanguage = targetLanguageID
+        needsLanguagePackDownload = false
+        let target = targetLanguageID
+        let source = sourceLanguageSelection == "auto" ? nil : sourceLanguageSelection
+        let provider = settings.translationProvider
+        settings.translateTargetLanguage = target
 
-        guard await coordinator.ensureExtensionsInstalled([.translate]) else {
-            return
+        isBusyTranslate = !overlay
+        isRenderingTranslationImage = overlay
+        defer {
+            isBusyTranslate = false
+            isRenderingTranslationImage = false
+            activeTranslationHelper = nil
         }
 
-        isBusyTranslate = true
-        defer { isBusyTranslate = false }
-
-        let reqSource: String? = (sourceLanguageSelection == "auto") ? nil : sourceLanguageSelection
-
+        let segments = overlay ? ocrBlocks.map(\.text) : nil
         do {
-            let execURL = try extensionManager.executableURL(for: .translate)
-            let response = try await ExtensionIPCClient.runRequest(
-                executableURL: execURL,
-                request: TranslateRequest(text: text, sourceLanguage: reqSource, targetLanguage: targetLanguageID),
-                responseType: TranslateResponse.self,
-                timeoutSeconds: 12
-            )
-
-            detectedSourceLanguage = response.detectedSourceLanguage
-            targetLanguageID = response.resolvedTargetLanguage
-
-            if response.ok {
-                translatedText = response.translatedText
-            } else if response.languagePackInstalled {
-                // macOS 15.x: language pack is already installed locally -> invoke seamless session automatically (zero extra click)
-                let src = response.detectedSourceLanguage ?? reqSource ?? "en-US"
-                let dst = response.resolvedTargetLanguage
-                triggerTranslationSession(source: src, target: dst)
-            } else if response.needsLanguagePackDownload {
-                let src = response.detectedSourceLanguage ?? reqSource ?? "en-US"
-                let dst = response.resolvedTargetLanguage
-                pendingLanguagePackDownload = (source: src, target: dst)
-                errorMessage = response.error
+            let translations: [String]
+            if provider == .offline {
+                guard await coordinator.ensureExtensionsInstalled([.translate]), !translationWindowClosed else { return }
+                let execURL = try extensionManager.executableURL(for: .translate)
+                activeTranslationHelper = execURL
+                let response = try await ExtensionIPCClient.runRequest(
+                    executableURL: execURL,
+                    request: TranslateRequest(
+                        text: text, sourceLanguage: source, targetLanguage: target,
+                        allowLanguagePackDownload: allowLanguagePackDownload, segments: segments
+                    ),
+                    responseType: TranslateResponse.self,
+                    timeoutSeconds: allowLanguagePackDownload ? 900 : (overlay ? 45 : 12)
+                )
+                guard !translationWindowClosed else { return }
+                detectedSourceLanguage = response.detectedSourceLanguage
+                targetLanguageID = response.resolvedTargetLanguage
+                guard response.ok else {
+                    needsLanguagePackDownload = response.needsLanguagePackDownload
+                    if !response.needsLanguagePackDownload { failedExtensionID = .translate }
+                    errorMessage = response.error ?? "离线翻译失败。"
+                    return
+                }
+                translations = overlay ? (response.translatedSegments ?? []) : [response.translatedText]
             } else {
-                failedExtensionID = .translate
-                errorMessage = response.error ?? "离线翻译失败"
+                let endpoint = try OnlineTranslation.endpoint(
+                    provider: provider, override: settings.translationEndpoints[provider.rawValue] ?? ""
+                )
+                translations = try await OnlineTranslation.translate(
+                    segments ?? [text], source: source, target: target, provider: provider, endpoint: endpoint,
+                    model: settings.onlineTranslationModel
+                )
+            }
+            guard !translationWindowClosed else { return }
+            if overlay {
+                guard let sourceCGImage,
+                      let image = TranslatedImageRenderer.render(
+                        source: sourceCGImage, blocks: ocrBlocks, translations: translations
+                      ) else {
+                    errorMessage = "无法合成译图。请确认扩展已更新。"
+                    return
+                }
+                translationImage = image
+                showTranslationImage = true
+            } else {
+                translationEngineLabel = provider.displayName
+                translatedText = translations.first ?? ""
             }
         } catch {
-            failedExtensionID = .translate
+            if provider == .offline { failedExtensionID = .translate }
             errorMessage = error.localizedDescription
         }
     }
 
     func triggerSystemLanguagePackDownload() {
-        guard let pair = pendingLanguagePackDownload else { return }
-        triggerTranslationSession(source: pair.source, target: pair.target)
+        guard needsLanguagePackDownload else { return }
+        let overlay = retryImageTranslation
+        Task { await executeTranslation(allowLanguagePackDownload: true, overlay: overlay) }
     }
 
-    private func triggerTranslationSession(source: String, target: String) {
-        isBusyTranslate = true
-        translationTaskNonce = UUID()
-        translationTaskConfig = TranslationSession.Configuration(
-            source: Locale.Language(identifier: source),
-            target: Locale.Language(identifier: target)
-        )
+    func exportTranslationImage() {
+        guard let translationImage else { return }
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.png]
+        panel.directoryURL = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
+        panel.nameFieldStringValue = settings.makeFileName(type: "translation", fileExtension: "png")
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            guard let png = AnnotationRenderer.encode(image: translationImage, format: .png) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            try png.write(to: url, options: .atomic)
+            EphemeralToastHUD.show("已保存译图")
+        } catch {
+            errorMessage = error.localizedDescription
+        }
     }
 
     func retryFailedOperation() {
         if failedExtensionID == .translate || showTranslationSection && !editableSourceText.isEmpty {
-            Task { await executeTranslation() }
+            let overlay = retryImageTranslation
+            Task { await executeTranslation(overlay: overlay) }
         } else {
             executeOCR(thenTranslate: showTranslationSection)
         }
@@ -643,8 +689,7 @@ private final class TextResultViewModel: ObservableObject {
             guard let self else { return }
             defer { self.isRepairingExtension = false }
             do {
-                try? self.extensionManager.uninstall(extID)
-                _ = try await self.coordinator.downloadWithFallback(extID, forceRefreshManifest: true)
+                _ = try await self.coordinator.downloadExtension(extID, forceRefreshManifest: true)
                 self.failedExtensionID = nil
                 EphemeralToastHUD.show("已修复重装扩展「\(extID.displayName)」")
                 self.retryFailedOperation()
@@ -785,6 +830,7 @@ private struct TextResultView: View {
                     .labelsHidden()
                     .frame(width: 122)
                     .controlSize(.small)
+                    .disabled(vm.isBusyTranslate || vm.isRenderingTranslationImage || vm.isBusyOCR)
                     .onChange(of: vm.sourceLanguageSelection) { _, _ in
                         Task { await vm.executeTranslation() }
                     }
@@ -797,7 +843,7 @@ private struct TextResultView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .help("一键互换源语言与目标语言")
-                    .disabled(vm.isBusyTranslate)
+                    .disabled(vm.isBusyTranslate || vm.isRenderingTranslationImage || vm.isBusyOCR)
 
                     Picker("目标语言", selection: $vm.targetLanguageID) {
                         ForEach(SupportedLanguageOption.translationLanguages) { opt in
@@ -807,6 +853,7 @@ private struct TextResultView: View {
                     .labelsHidden()
                     .frame(width: 106)
                     .controlSize(.small)
+                    .disabled(vm.isBusyTranslate || vm.isRenderingTranslationImage || vm.isBusyOCR)
                     .onChange(of: vm.targetLanguageID) { _, _ in
                         Task { await vm.executeTranslation() }
                     }
@@ -821,7 +868,42 @@ private struct TextResultView: View {
                         Task { await vm.executeTranslation() }
                     }
                     .controlSize(.small)
-                    .disabled(vm.isBusyTranslate)
+                    .disabled(vm.isBusyTranslate || vm.isRenderingTranslationImage || vm.isBusyOCR)
+                }
+            }
+
+            if vm.showTranslationSection, !vm.ocrBlocks.isEmpty {
+                HStack {
+                    Button(vm.showTranslationImage ? "返回文字译文" : "原位译文预览") {
+                        if vm.translationImage != nil {
+                            vm.showTranslationImage.toggle()
+                        } else {
+                            Task { await vm.executeTranslation(overlay: true) }
+                        }
+                    }
+                    .disabled(vm.isBusyOCR || vm.isBusyTranslate || vm.isRenderingTranslationImage)
+                    if vm.isRenderingTranslationImage { ProgressView().controlSize(.small) }
+                    Spacer()
+                    if vm.translationImage != nil {
+                        Button("导出译图…", action: vm.exportTranslationImage)
+                    }
+                }
+            }
+
+            if !vm.qrCodes.isEmpty {
+                DisclosureGroup("二维码（\(vm.qrCodes.count)）") {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 6) {
+                            ForEach(vm.qrCodes, id: \.self) { code in
+                                HStack {
+                                    Text(code).textSelection(.enabled)
+                                    Spacer()
+                                    Button("复制") { onCopyAndMaybeClose(code) }
+                                }
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 140)
                 }
             }
 
@@ -843,7 +925,7 @@ private struct TextResultView: View {
                             onCloseWindow()
                         }
                         .controlSize(.small)
-                    } else if vm.pendingLanguagePackDownload != nil {
+                    } else if vm.needsLanguagePackDownload {
                         Button("下载系统离线语言包") {
                             vm.triggerSystemLanguagePackDownload()
                         }
@@ -869,7 +951,15 @@ private struct TextResultView: View {
             }
 
             // Content area (supports side-by-side original image + recognized bounding boxes)
-            if vm.isBusyOCR {
+            if vm.showTranslationImage, let image = vm.translationImage {
+                GeometryReader { geometry in
+                    Image(decorative: image, scale: 1)
+                        .resizable()
+                        .scaledToFit()
+                        .frame(width: geometry.size.width, height: geometry.size.height)
+                        .accessibilityLabel("原位译文预览")
+                }
+            } else if vm.isBusyOCR {
                 VStack(spacing: 8) {
                     ProgressView()
                     Text("正在隔离进程中运行本地 Vision OCR 识别…")
@@ -905,7 +995,7 @@ private struct TextResultView: View {
 
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
-                                    Text("译文（macOS 原生离线翻译）")
+                                    Text("译文（\(vm.translationEngineLabel)）")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                     if vm.isBusyTranslate {
@@ -972,25 +1062,7 @@ private struct TextResultView: View {
         }
         .padding(14)
         .frame(minWidth: vm.showOriginalOverlayView ? 700 : 500, minHeight: 380)
-        // Executed seamlessly on macOS 15 when pack is installed, or interactively when pack needs downloading
-        .translationTask(vm.translationTaskConfig) { session in
-            vm.isBusyTranslate = true
-            let sourceText = vm.editableSourceText
-            nonisolated(unsafe) let safeSession = session
-            defer {
-                vm.isBusyTranslate = false
-                vm.translationTaskConfig = nil
-            }
-            do {
-                try await safeSession.prepareTranslation()
-                let response = try await safeSession.translate(sourceText)
-                vm.translatedText = response.targetText
-                vm.pendingLanguagePackDownload = nil
-                vm.errorMessage = nil
-            } catch {
-                vm.errorMessage = "离线翻译或语言包下载失败：\(error.localizedDescription)"
-            }
-        }
+
     }
 }
 

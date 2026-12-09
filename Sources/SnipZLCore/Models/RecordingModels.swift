@@ -8,17 +8,20 @@ public struct AudioCaptureSelection: Codable, Sendable, Equatable {
     public var microphoneDeviceID: String?
     /// When recording a single window, optionally restrict system audio capture to only that window's owning app.
     public var captureWindowAppAudioOnly: Bool
+    public var separateAudioTracks: Bool
 
     public init(
         captureMicrophone: Bool = false,
         captureSystemAudio: Bool = true,
         microphoneDeviceID: String? = nil,
-        captureWindowAppAudioOnly: Bool = false
+        captureWindowAppAudioOnly: Bool = false,
+        separateAudioTracks: Bool = false
     ) {
         self.captureMicrophone = captureMicrophone
         self.captureSystemAudio = captureSystemAudio
         self.microphoneDeviceID = microphoneDeviceID
         self.captureWindowAppAudioOnly = captureWindowAppAudioOnly
+        self.separateAudioTracks = separateAudioTracks
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -26,6 +29,7 @@ public struct AudioCaptureSelection: Codable, Sendable, Equatable {
         case captureSystemAudio
         case microphoneDeviceID
         case captureWindowAppAudioOnly
+        case separateAudioTracks
     }
 
     public init(from decoder: Decoder) throws {
@@ -34,6 +38,7 @@ public struct AudioCaptureSelection: Codable, Sendable, Equatable {
         self.captureSystemAudio = try container.decodeIfPresent(Bool.self, forKey: .captureSystemAudio) ?? true
         self.microphoneDeviceID = try container.decodeIfPresent(String.self, forKey: .microphoneDeviceID)
         self.captureWindowAppAudioOnly = try container.decodeIfPresent(Bool.self, forKey: .captureWindowAppAudioOnly) ?? false
+        self.separateAudioTracks = try container.decodeIfPresent(Bool.self, forKey: .separateAudioTracks) ?? false
     }
 
     public var modeSummary: String {
@@ -41,7 +46,7 @@ public struct AudioCaptureSelection: Codable, Sendable, Equatable {
         case (false, false): return "静音"
         case (true, false): return "仅麦克风"
         case (false, true): return "仅媒体声音"
-        case (true, true): return "麦克风 + 媒体声音"
+        case (true, true): return separateAudioTracks ? "麦克风 + 媒体声音（双音轨）" : "麦克风 + 媒体声音"
         }
     }
 }

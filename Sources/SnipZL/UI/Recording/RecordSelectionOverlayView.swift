@@ -174,6 +174,7 @@ private final class RecordingPrepToolbarView: NSView {
         let onToggleMicrophone: () -> Void
         let onSelectMicrophoneID: (String?) -> Void
         let onSelectAspectRatio: (RecordingAspectRatio) -> Void
+        let onSetDimensions: (Int, Int) -> Bool
         let onSelectFrameRate: (RecordingFrameRate) -> Void
         let onToggleShowsCursor: () -> Void
         let onSelectCountdown: (Int) -> Void
@@ -188,6 +189,9 @@ private final class RecordingPrepToolbarView: NSView {
     private let glass = NSVisualEffectView()
 
     private let dimLabel = NSTextField(labelWithString: "")
+    private let widthField = NSTextField()
+    private let heightField = NSTextField()
+    private var dimensionFields: NSStackView!
     private let aspectPopup = NSPopUpButton()
     private let sysAudioBtn = NSButton()
     private let appAudioOnlyBtn = NSButton()
@@ -302,9 +306,30 @@ private final class RecordingPrepToolbarView: NSView {
         configureActionButton(startBtn, title: "● 开始录制", bgColor: NSColor.systemRed, action: #selector(handleStart))
         startBtn.font = .systemFont(ofSize: 12, weight: .semibold)
 
+        for (field, label) in [(widthField, "宽度"), (heightField, "高度")] {
+            field.controlSize = .small
+            field.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+            field.alignment = .right
+            field.toolTip = "\(label)（偶数像素），按回车应用"
+            field.setAccessibilityLabel("\(label)（像素）")
+            field.widthAnchor.constraint(equalToConstant: 44).isActive = true
+            field.target = self
+            field.action = #selector(applyDimensions)
+        }
+        let applyButton = NSButton(title: "应用", target: self, action: #selector(applyDimensions))
+        applyButton.controlSize = .small
+        dimensionFields = NSStackView(views: [
+            widthField, NSTextField(labelWithString: "×"), heightField,
+            NSTextField(labelWithString: "px"), applyButton
+        ])
+        dimensionFields.spacing = 4
+        widthField.nextKeyView = heightField
+        heightField.nextKeyView = widthField
+
         // Two compact rows keep the floating bar narrow enough for 13-inch screens without clipping
         let row1 = NSStackView(views: [
             dimLabel,
+            dimensionFields,
             aspectPopup,
             makeDivider(),
             fpsPopup,
@@ -348,13 +373,18 @@ private final class RecordingPrepToolbarView: NSView {
     }
 
     func update(
-        dimensionText: String,
+        pixelWidth: Int,
+        pixelHeight: Int,
         aspectRatio: RecordingAspectRatio,
         isWindowTarget: Bool,
         hasSavedRegionOnDisplay: Bool,
         settings: AppSettings
     ) {
-        dimLabel.stringValue = dimensionText
+        dimLabel.stringValue = "\(pixelWidth) × \(pixelHeight) px"
+        dimLabel.isHidden = !isWindowTarget
+        dimensionFields.isHidden = isWindowTarget
+        if widthField.currentEditor() == nil { widthField.stringValue = String(pixelWidth) }
+        if heightField.currentEditor() == nil { heightField.stringValue = String(pixelHeight) }
 
         if let idx = aspectPopup.itemArray.firstIndex(where: { ($0.representedObject as? String) == aspectRatio.rawValue }) {
             aspectPopup.selectItem(at: idx)
@@ -448,6 +478,19 @@ private final class RecordingPrepToolbarView: NSView {
 
     @objc private func handleSysAudio() { callbacks.onToggleSystemAudio() }
     @objc private func handleWindowAppAudioOnly() { callbacks.onToggleWindowAppAudioOnly() }
+    @objc private func applyDimensions() {
+        let widthText = widthField.currentEditor()?.string ?? widthField.stringValue
+        let heightText = heightField.currentEditor()?.string ?? heightField.stringValue
+        guard let width = Int(widthText.trimmingCharacters(in: .whitespaces)),
+              let height = Int(heightText.trimmingCharacters(in: .whitespaces)),
+              callbacks.onSetDimensions(width, height) else {
+            NSSound.beep()
+            return
+        }
+        widthField.stringValue = String(width)
+        heightField.stringValue = String(height)
+    }
+
     @objc private func handleMic() { callbacks.onToggleMicrophone() }
     @objc private func handleMicChanged() {
         let id = micPopup.selectedItem?.representedObject as? String
@@ -585,6 +628,9 @@ final class RecordSelectionOverlayView: NSView {
                 onSelectAspectRatio: { [weak self] ratio in
                     self?.applyAspectRatio(ratio)
                 },
+                onSetDimensions: { [weak self] width, height in
+                    self?.applyDimensions(width: width, height: height) ?? false
+                },
                 onSelectFrameRate: { [weak self] fps in
                     self?.settings.recordingFrameRate = fps
                 },
@@ -625,6 +671,24 @@ final class RecordSelectionOverlayView: NSView {
             enabled: shouldMonitor,
             deviceID: settings.recordingAudio.microphoneDeviceID
         )
+    }
+
+    private func applyDimensions(width: Int, height: Int) -> Bool {
+        guard let current = selectionRect, selectedWindowID == nil else { return false }
+        let scale = screen.backingScaleFactor
+        let size = CGSize(width: CGFloat(width) / scale, height: CGFloat(height) / scale)
+        guard width.isMultiple(of: 2), height.isMultiple(of: 2),
+              size.width >= 24, size.height >= 24,
+              size.width <= bounds.width, size.height <= bounds.height else { return false }
+
+        let x = min(bounds.maxX - size.width, max(bounds.minX, current.minX))
+        let y = min(bounds.maxY - size.height, max(bounds.minY, current.minY))
+        selectionRect = CGRect(origin: CGPoint(x: x, y: y), size: size)
+        activeAspectRatio = .free
+        window?.makeFirstResponder(self)
+        refreshPrepBar()
+        needsDisplay = true
+        return true
     }
 
     private func applyAspectRatio(_ ratio: RecordingAspectRatio) {
@@ -835,7 +899,8 @@ final class RecordSelectionOverlayView: NSView {
         let pxW = max(2, Int((sel.width * screen.backingScaleFactor).rounded()) & ~1)
         let pxH = max(2, Int((sel.height * screen.backingScaleFactor).rounded()) & ~1)
         prepToolbar.update(
-            dimensionText: "\(pxW) × \(pxH) px",
+            pixelWidth: pxW,
+            pixelHeight: pxH,
             aspectRatio: activeAspectRatio,
             isWindowTarget: selectedWindowID != nil,
             hasSavedRegionOnDisplay: savedRegionOnThisDisplay != nil,
@@ -859,7 +924,7 @@ final class RecordSelectionOverlayView: NSView {
     private func confirmStartRecording() {
         guard let sel = selectionRect else { return }
         micLevelMonitor?.stop()
-        let isFullScreen = abs(sel.width - bounds.width) < 2 && abs(sel.height - bounds.height) < 2
+        let isFullScreen = sel.equalTo(bounds)
         let target: RecordingTarget
         if let windowID = selectedWindowID {
             target = .window(windowID: windowID)

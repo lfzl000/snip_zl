@@ -158,7 +158,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             openSettings(initialTab: .extensions)
             return
         }
-        let required = (extensionID == .translate) ? [ExtensionID.ocr, .translate] : [.ocr]
+        let required = extensionWorkflow.requiredExtensions(autoTranslate: extensionID == .translate)
         Task { @MainActor [weak self] in
             guard let self else { return }
             guard await self.extensionWorkflow.ensureExtensionsInstalled(required) else { return }

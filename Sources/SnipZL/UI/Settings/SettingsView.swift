@@ -2,6 +2,7 @@ import AppKit
 import AVFoundation
 import SnipZLCore
 import SwiftUI
+import UniformTypeIdentifiers
 import Translation
 
 struct SettingsView: View {
@@ -424,6 +425,8 @@ private struct RecordingSettingsTab: View {
                 Toggle("窗口录制时仅采集该应用声音", isOn: $settings.recordingAudio.captureWindowAppAudioOnly)
                     .disabled(!settings.recordingAudio.captureSystemAudio)
                 Toggle("录制麦克风声音（macOS 15 原生同步）", isOn: $settings.recordingAudio.captureMicrophone)
+                Toggle("将麦克风与系统声音保存为独立音轨", isOn: $settings.recordingAudio.separateAudioTracks)
+                    .help("同时启用麦克风与系统声音时生效。")
 
                 Picker("默认麦克风设备", selection: Binding(
                     get: { settings.recordingAudio.microphoneDeviceID ?? "" },
@@ -493,6 +496,8 @@ private struct ExtensionsSettingsTab: View {
     @State private var noticeText: String?
     @State private var languagePacks: [LanguagePackRowItem] = []
     @State private var downloadPackConfig: TranslationSession.Configuration?
+    @State private var onlineAPIKey = ""
+    @State private var onlineKeyStatus: String?
 
     private static let monitoredPairs: [(String, String, String)] = [
         ("en-US", "zh-Hans", "英语 ↔ 简体中文"),
@@ -579,7 +584,10 @@ private struct ExtensionsSettingsTab: View {
                 // Extension preferences
                 Form {
                     Section("OCR 与翻译偏好设置") {
-                        TextField("扩展清单地址 (Manifest URL)", text: $settings.extensionManifestURL)
+                        HStack {
+                            TextField("扩展清单地址（留空使用随附扩展）", text: $settings.extensionManifestURL)
+                            Button("选择清单…", action: chooseManifest)
+                        }
 
                         Toggle("OCR 复制文本后自动关闭悬浮窗", isOn: $settings.ocrAutoCloseAfterCopy)
 
@@ -616,6 +624,52 @@ private struct ExtensionsSettingsTab: View {
                 }
                 .formStyle(.grouped)
                 .frame(height: 210)
+                GroupBox("翻译引擎") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Picker("引擎", selection: $settings.translationProvider) {
+                            ForEach(TranslationProvider.allCases) { provider in
+                                Text(provider.displayName).tag(provider)
+                            }
+                        }
+                        .onChange(of: settings.translationProvider) { _, _ in
+                            onlineAPIKey = ""
+                            onlineKeyStatus = nil
+                        }
+
+                        if settings.translationProvider != .offline {
+                            let provider = settings.translationProvider
+                            TextField("接口地址", text: Binding(
+                                get: { settings.translationEndpoints[provider.rawValue] ?? provider.defaultEndpoint },
+                                set: { settings.translationEndpoints[provider.rawValue] = $0 }
+                            ))
+                            if provider == .openAI {
+                                if let endpoint = try? OnlineTranslation.endpoint(
+                                    provider: provider, override: settings.translationEndpoints[provider.rawValue] ?? ""
+                                ) {
+                                    Text("请求地址 \(OnlineTranslation.requestEndpoint(for: endpoint, provider: provider).absoluteString)")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .textSelection(.enabled)
+                                }
+                                TextField("模型", text: $settings.onlineTranslationModel)
+                            }
+                            HStack {
+                                SecureField("API 密钥", text: $onlineAPIKey)
+                                Button("存入钥匙串") { updateOnlineKey(onlineAPIKey) }
+                                    .disabled(onlineAPIKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                Button("移除密钥") { updateOnlineKey(nil) }
+                            }
+                            Text("在线翻译会将待翻译的文字发送到上述接口。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            if let onlineKeyStatus {
+                                Text(onlineKeyStatus).font(.caption)
+                            }
+                        }
+                    }
+                    .padding(6)
+                }
+
             }
         }
         .onAppear {
@@ -733,22 +787,35 @@ private struct ExtensionsSettingsTab: View {
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
     }
 
+    private func updateOnlineKey(_ key: String?) {
+        do {
+            let provider = settings.translationProvider
+            let url = try OnlineTranslation.endpoint(provider: provider, override: settings.translationEndpoints[provider.rawValue] ?? "")
+            try OnlineTranslation.storeKey(key?.trimmingCharacters(in: .whitespacesAndNewlines), provider: provider, endpoint: url)
+            onlineAPIKey = ""
+            onlineKeyStatus = key == nil ? "已移除当前接口的密钥。" : "已保存当前接口的密钥。"
+        } catch {
+            onlineKeyStatus = error.localizedDescription
+        }
+    }
+
+    private func chooseManifest() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [.json]
+        panel.prompt = "选择清单"
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.extensionManifestURL = url.absoluteString
+        }
+    }
+
     private func checkExtensionUpdates() {
         isCheckingUpdates = true
         noticeText = nil
         Task {
             defer { isCheckingUpdates = false }
             do {
-                let updates: [ExtensionManifestEntry]
-                do {
-                    updates = try await extensionManager.checkForUpdates(manifestURLString: settings.extensionManifestURL)
-                } catch {
-                    if let local = ExtensionWorkflowCoordinator.localDevManifestURLString() {
-                        updates = try await extensionManager.checkForUpdates(manifestURLString: local)
-                    } else {
-                        throw error
-                    }
-                }
+                let source = try ExtensionWorkflowCoordinator.manifestSource(configuredURL: settings.extensionManifestURL)
+                let updates = try await extensionManager.checkForUpdates(manifestURLString: source)
                 if updates.isEmpty {
                     noticeText = "已检查扩展清单，当前已安装扩展均为最新版本。"
                 } else {
@@ -765,29 +832,16 @@ private struct ExtensionsSettingsTab: View {
         noticeText = nil
         Task {
             do {
-                let meta: InstalledExtensionMetadata
-                do {
-                    meta = try await extensionManager.downloadAndInstall(
-                        id,
-                        manifestURLString: settings.extensionManifestURL,
-                        forceRefreshManifest: forceRefresh
-                    )
-                } catch ExtensionManagerError.downloadCancelled {
-                    noticeText = "已取消下载「\(id.displayName)」。"
-                    return
-                } catch {
-                    if let localFallback = ExtensionWorkflowCoordinator.localDevManifestURLString() {
-                        meta = try await extensionManager.downloadAndInstall(
-                            id,
-                            manifestURLString: localFallback,
-                            forceRefreshManifest: forceRefresh
-                        )
-                    } else {
-                        throw error
-                    }
-                }
+                let source = try ExtensionWorkflowCoordinator.manifestSource(configuredURL: settings.extensionManifestURL)
+                let meta = try await extensionManager.downloadAndInstall(
+                    id,
+                    manifestURLString: source,
+                    forceRefreshManifest: forceRefresh
+                )
                 let sizeText = ByteCountFormatter.string(fromByteCount: meta.sizeBytes, countStyle: .file)
                 noticeText = "已安装 \(id.displayName) v\(meta.version)（\(sizeText)，SHA-256 与签名校验通过）。"
+            } catch ExtensionManagerError.downloadCancelled {
+                noticeText = "已取消下载「\(id.displayName)」。"
             } catch {
                 noticeText = "「\(id.displayName)」下载失败：\(error.localizedDescription)"
             }

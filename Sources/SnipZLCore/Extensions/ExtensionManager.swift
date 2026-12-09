@@ -49,7 +49,7 @@ public final class ExtensionManager: ObservableObject {
     private let expectedTeamID: String?
     private let fileManager: FileManager
     private var activeDownloadTasks: [ExtensionID: Task<InstalledExtensionMetadata, Error>] = [:]
-    private var previousStatesBeforeDownload: [ExtensionID: ExtensionInstallState] = [:]
+    private var manifestSource: URL?
 
     public init(
         baseDirectory: URL? = nil,
@@ -221,13 +221,10 @@ public final class ExtensionManager: ObservableObject {
     }
 
     private nonisolated static func isMachOBinary(at url: URL) -> Bool {
-        guard let handle = try? FileHandle(forReadingFrom: url),
-              let header = try? handle.read(upToCount: 4),
-              header.count == 4 else {
-            return false
-        }
-        try? handle.close()
-        let magic = header.withUnsafeBytes { $0.load(as: UInt32.self) }
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return false }
+        defer { try? handle.close() }
+        guard let header = try? handle.read(upToCount: 4), header.count == 4 else { return false }
+        let magic = header.withUnsafeBytes { $0.loadUnaligned(as: UInt32.self) }
         let knownMagics: Set<UInt32> = [
             0xfeedface, 0xcefaedfe, // 32-bit Mach-O
             0xfeedfacf, 0xcffaedfe, // 64-bit Mach-O
@@ -243,21 +240,38 @@ public final class ExtensionManager: ObservableObject {
 
     /// Fetches the remote extension manifest JSON on demand.
     public func fetchManifest(from urlString: String) async throws -> ExtensionManifest {
-        guard let url = URL(string: urlString) else {
+        guard let url = URL(string: urlString),
+              url.isFileURL || ["https", "http"].contains(url.scheme) else {
             throw ExtensionManagerError.invalidManifestURL
         }
         let data: Data
+        let baseURL: URL
         if url.isFileURL {
             data = try Data(contentsOf: url)
+            baseURL = url
         } else {
             let (fetched, response) = try await URLSession.shared.data(from: url)
             if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
                 throw ExtensionManagerError.downloadFailed("HTTP \(http.statusCode)")
             }
             data = fetched
+            baseURL = response.url ?? url
         }
-        let manifest = try Self.decodeManifest(from: data)
+        let decoded = try Self.decodeManifest(from: data)
+        let modules = try decoded.modules.map { entry in
+            guard let downloadURL = URL(string: entry.downloadURL.relativeString, relativeTo: baseURL)?.absoluteURL,
+                  (downloadURL.isFileURL && url.isFileURL) || ["https", "http"].contains(downloadURL.scheme) else {
+                throw ExtensionManagerError.invalidManifestURL
+            }
+            return ExtensionManifestEntry(
+                id: entry.id, version: entry.version, minAppVersion: entry.minAppVersion,
+                downloadURL: downloadURL, sizeBytes: entry.sizeBytes, sha256: entry.sha256,
+                executableName: entry.executableName
+            )
+        }
+        let manifest = ExtensionManifest(schemaVersion: decoded.schemaVersion, publishedAt: decoded.publishedAt, modules: modules)
         availableManifest = manifest
+        manifestSource = url
         return manifest
     }
 
@@ -357,59 +371,53 @@ public final class ExtensionManager: ObservableObject {
         return metadata
     }
 
-    /// Cancels an in-flight extension download and restores the prior install state cleanly.
+    /// Cancels the current transfer while retaining bytes for the next attempt.
     public func cancelDownload(for id: ExtensionID) {
         activeDownloadTasks[id]?.cancel()
-        activeDownloadTasks.removeValue(forKey: id)
-        if let prev = previousStatesBeforeDownload.removeValue(forKey: id) {
-            states[id] = prev
-        } else if !isInstalled(id) {
-            states[id] = .notInstalled
-        }
     }
 
-    /// Downloads and installs a module with real streaming byte progress, live speed tracking, and cancellation support.
     public func downloadAndInstall(
         _ id: ExtensionID,
         manifestURLString: String,
-        forceRefreshManifest: Bool = false
+        forceRefreshManifest: Bool = false,
+        minimumExtensionVersion: String? = nil
     ) async throws -> InstalledExtensionMetadata {
         if let existingTask = activeDownloadTasks[id] {
-            return try await existingTask.value
+            let metadata = try await existingTask.value
+            try Self.checkMinimumVersion(metadata.version, minimum: minimumExtensionVersion)
+            return metadata
         }
 
-        previousStatesBeforeDownload[id] = state(for: id)
+        let previousState = state(for: id)
         states[id] = .downloading(ExtensionDownloadProgress(fraction: 0.0))
 
         let task = Task<InstalledExtensionMetadata, Error> { @MainActor [weak self] in
             guard let self else { throw ExtensionManagerError.downloadCancelled }
-            defer {
-                self.activeDownloadTasks.removeValue(forKey: id)
-                self.previousStatesBeforeDownload.removeValue(forKey: id)
-            }
+            defer { self.activeDownloadTasks.removeValue(forKey: id) }
 
             do {
                 try Task.checkCancellation()
                 let manifest: ExtensionManifest
-                if !forceRefreshManifest, let cached = self.availableManifest {
+                if !forceRefreshManifest, self.manifestSource == URL(string: manifestURLString),
+                   let cached = self.availableManifest {
                     manifest = cached
                 } else {
                     manifest = try await self.fetchManifest(from: manifestURLString)
                 }
-
                 guard let entry = manifest.modules.first(where: { $0.id == id }) else {
                     throw ExtensionManagerError.moduleNotInManifest(id)
                 }
 
+                try Self.checkMinimumVersion(entry.version, minimum: minimumExtensionVersion)
                 let data = try await self.streamDownload(entry: entry)
                 try Task.checkCancellation()
                 return try self.installPayload(data, for: entry)
-            } catch is CancellationError {
-                let prev = self.previousStatesBeforeDownload[id] ?? .notInstalled
-                self.states[id] = prev
-                throw ExtensionManagerError.downloadCancelled
             } catch {
-                self.states[id] = .failed(message: error.localizedDescription)
+                if Task.isCancelled {
+                    self.states[id] = previousState
+                    throw ExtensionManagerError.downloadCancelled
+                }
+                self.states[id] = previousState.isInstalled ? previousState : .failed(message: error.localizedDescription)
                 throw error
             }
         }
@@ -418,86 +426,138 @@ public final class ExtensionManager: ObservableObject {
         return try await task.value
     }
 
-    private func streamDownload(entry: ExtensionManifestEntry) async throws -> Data {
-        let expectedTotal = max(entry.sizeBytes, 1)
+    private static func checkMinimumVersion(_ version: String, minimum: String?) throws {
+        if let minimum, compareVersions(version, minimum) == .orderedAscending {
+            throw ExtensionManagerError.downloadFailed("当前来源仅提供扩展 \(version)，请使用包含 \(minimum) 或更高版本的清单")
+        }
+    }
 
+    private func streamDownload(entry: ExtensionManifestEntry) async throws -> Data {
         if entry.downloadURL.isFileURL {
-            let data = try Data(contentsOf: entry.downloadURL)
-            states[entry.id] = .downloading(
-                ExtensionDownloadProgress(
-                    fraction: 1.0,
-                    downloadedBytes: Int64(data.count),
-                    totalBytes: Int64(data.count),
-                    bytesPerSecond: Double(data.count) * 10
-                )
-            )
-            return data
+            return try Data(contentsOf: entry.downloadURL)
+        }
+        guard entry.sizeBytes > 0 else {
+            throw ExtensionManagerError.downloadFailed("清单中的扩展大小无效")
         }
 
-        let (asyncBytes, response) = try await URLSession.shared.bytes(from: entry.downloadURL)
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+        let directory = partialDownloadDirectory(for: entry.id)
+        try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
+        // The digest is also checked by the installer before any payload can run.
+        let cacheKey = Self.sha256Hex(of: Data(entry.sha256.lowercased().utf8))
+        let partial = directory.appendingPathComponent(cacheKey)
+        for item in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+        where item.lastPathComponent != cacheKey {
+            try fileManager.removeItem(at: item)
+        }
+
+        var offset = (try? partial.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? 0
+        if offset >= entry.sizeBytes {
+            if offset == entry.sizeBytes,
+               let data = try? Data(contentsOf: partial),
+               Self.sha256Hex(of: data) == entry.sha256.lowercased() {
+                try fileManager.removeItem(at: partial)
+                return data
+            }
+            try fileManager.removeItem(at: partial)
+            offset = 0
+        }
+
+        var request = URLRequest(url: entry.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData)
+        request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+        if offset > 0 { request.setValue("bytes=\(offset)-", forHTTPHeaderField: "Range") }
+
+        let transfer = ExtensionDownloadTransfer()
+        let session = URLSession(configuration: .ephemeral, delegate: transfer, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+        task.resume()
+        defer { session.invalidateAndCancel() }
+
+        var events = transfer.events.makeAsyncIterator()
+        guard case .response(let http) = try await events.next() else {
+            try Task.checkCancellation()
+            throw ExtensionManagerError.downloadFailed("下载源没有返回 HTTP 响应")
+        }
+        switch http.statusCode {
+        case 200:
+            try Data().write(to: partial, options: .atomic)
+            offset = 0
+        case 206 where offset > 0:
+            let expectedRange = "bytes \(offset)-\(entry.sizeBytes - 1)/\(entry.sizeBytes)"
+            guard http.value(forHTTPHeaderField: "Content-Range") == expectedRange else {
+                try fileManager.removeItem(at: partial)
+                throw ExtensionManagerError.downloadFailed("服务器返回了无效的续传范围，请重试")
+            }
+        case 416 where offset > 0:
+            try fileManager.removeItem(at: partial)
+            throw ExtensionManagerError.downloadFailed("服务器无法续传当前片段，请重试")
+        default:
             throw ExtensionManagerError.downloadFailed("HTTP \(http.statusCode)")
         }
+        try Task.checkCancellation()
 
-        let totalBytes = response.expectedContentLength > 0 ? response.expectedContentLength : expectedTotal
-        var buffer = Data()
-        buffer.reserveCapacity(Int(min(totalBytes, 32 * 1024 * 1024)))
-
-        let startTime = Date()
-        var lastEmit = startTime
-        var chunk = [UInt8]()
-        chunk.reserveCapacity(65_536)
-
-        for try await byte in asyncBytes {
+        let file = try FileHandle(forWritingTo: partial)
+        defer { try? file.close() }
+        try file.seek(toOffset: UInt64(offset))
+        let start = Date()
+        reportProgress(entry, written: offset, offset: offset, start: start)
+        var lastReport = Date.distantPast
+        var written = offset
+        while let event = try await events.next() {
             try Task.checkCancellation()
-            chunk.append(byte)
-            if chunk.count >= 65_536 {
-                buffer.append(contentsOf: chunk)
-                chunk.removeAll(keepingCapacity: true)
-
-                let now = Date()
-                if now.timeIntervalSince(lastEmit) >= 0.08 {
-                    let elapsed = max(0.05, now.timeIntervalSince(startTime))
-                    let speed = Double(buffer.count) / elapsed
-                    let fraction = min(0.99, Double(buffer.count) / Double(max(1, totalBytes)))
-                    states[entry.id] = .downloading(
-                        ExtensionDownloadProgress(
-                            fraction: fraction,
-                            downloadedBytes: Int64(buffer.count),
-                            totalBytes: totalBytes,
-                            bytesPerSecond: speed
-                        )
-                    )
-                    lastEmit = now
-                }
+            guard case .data(let data) = event else {
+                throw ExtensionManagerError.downloadFailed("下载源返回了意外的 HTTP 响应")
+            }
+            guard written + Int64(data.count) <= entry.sizeBytes else {
+                try fileManager.removeItem(at: partial)
+                throw ExtensionManagerError.downloadFailed("扩展文件超出清单标记的大小")
+            }
+            try file.write(contentsOf: data)
+            written += Int64(data.count)
+            let now = Date()
+            if now.timeIntervalSince(lastReport) >= 0.08 {
+                reportProgress(entry, written: written, offset: offset, start: start)
+                lastReport = now
             }
         }
-
-        if !chunk.isEmpty {
-            buffer.append(contentsOf: chunk)
+        try Task.checkCancellation()
+        guard written == entry.sizeBytes else {
+            throw ExtensionManagerError.downloadFailed("下载未完成，请重试")
         }
+        reportProgress(entry, written: written, offset: offset, start: start)
+        let data = try Data(contentsOf: partial)
+        try fileManager.removeItem(at: partial)
+        return data
+    }
 
-        let elapsed = max(0.05, Date().timeIntervalSince(startTime))
-        states[entry.id] = .downloading(
-            ExtensionDownloadProgress(
-                fraction: 1.0,
-                downloadedBytes: Int64(buffer.count),
-                totalBytes: max(totalBytes, Int64(buffer.count)),
-                bytesPerSecond: Double(buffer.count) / elapsed
-            )
-        )
-        return buffer
+    private func reportProgress(_ entry: ExtensionManifestEntry, written: Int64, offset: Int64, start: Date) {
+        states[entry.id] = .downloading(ExtensionDownloadProgress(
+            fraction: Double(written) / Double(entry.sizeBytes),
+            downloadedBytes: written,
+            totalBytes: entry.sizeBytes,
+            bytesPerSecond: Double(written - offset) / max(0.05, Date().timeIntervalSince(start))
+        ))
+    }
+
+    private func partialDownloadDirectory(for id: ExtensionID) -> URL {
+        baseDirectory.appendingPathComponent(".downloads", isDirectory: true)
+            .appendingPathComponent(id.rawValue, isDirectory: true)
     }
 
     /// Completely removes an installed extension module from disk to reclaim storage.
     public func uninstall(_ id: ExtensionID) throws {
-        cancelDownload(for: id)
+        guard activeDownloadTasks[id] == nil else {
+            throw ExtensionManagerError.downloadFailed("请先取消正在进行的下载")
+        }
         if let oldExec = try? executableURL(for: id) {
             ExtensionHelperSessionPool.shared.invalidate(executableURL: oldExec)
         }
         let dir = moduleDirectory(for: id)
         if fileManager.fileExists(atPath: dir.path) {
             try fileManager.removeItem(at: dir)
+        }
+        let partials = partialDownloadDirectory(for: id)
+        if fileManager.fileExists(atPath: partials.path) {
+            try fileManager.removeItem(at: partials)
         }
         states[id] = .notInstalled
     }
@@ -509,5 +569,43 @@ public final class ExtensionManager: ObservableObject {
                 partial += meta.sizeBytes
             }
         }
+    }
+}
+
+/// Delivers received chunks even when the server closes the connection mid-response.
+private final class ExtensionDownloadTransfer: NSObject, URLSessionDataDelegate {
+    enum Event: Sendable {
+        case response(HTTPURLResponse)
+        case data(Data)
+    }
+
+    let events: AsyncThrowingStream<Event, any Error>
+    private let continuation: AsyncThrowingStream<Event, any Error>.Continuation
+
+    override init() {
+        (events, continuation) = AsyncThrowingStream.makeStream()
+        super.init()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        guard let response = response as? HTTPURLResponse else {
+            completionHandler(.cancel)
+            return
+        }
+        continuation.yield(.response(response))
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        continuation.yield(.data(data))
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        continuation.finish(throwing: error)
     }
 }

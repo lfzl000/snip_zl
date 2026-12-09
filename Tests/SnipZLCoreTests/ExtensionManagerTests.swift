@@ -12,6 +12,36 @@ struct ExtensionManagerTests {
         return dir
     }
 
+    @Test("Installs from a moved companion directory and reloads a different manifest source")
+    func portableManifest() async throws {
+        let root = try makeTempDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let manager = ExtensionManager(baseDirectory: root.appendingPathComponent("installed"))
+        let manifestURLs = try (1...2).map { revision -> URL in
+            let source = root.appendingPathComponent("Package \(revision)")
+            try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true)
+            let payload = Data("#!/bin/sh\necho \(revision)\n".utf8)
+            let name = "snipzl-ocr-helper"
+            try payload.write(to: source.appendingPathComponent(name))
+            let entry = ExtensionManifestEntry(
+                id: .ocr,
+                version: "0.2.\(revision)",
+                minAppVersion: "0.1.0",
+                downloadURL: URL(string: name)!,
+                sizeBytes: Int64(payload.count),
+                sha256: ExtensionManager.sha256Hex(of: payload),
+                executableName: name
+            )
+            let manifestURL = source.appendingPathComponent("extensions-manifest.json")
+            try JSONEncoder().encode(ExtensionManifest(publishedAt: "", modules: [entry])).write(to: manifestURL)
+            return manifestURL
+        }
+        let first = try await manager.downloadAndInstall(.ocr, manifestURLString: manifestURLs[0].absoluteString)
+        let second = try await manager.downloadAndInstall(.ocr, manifestURLString: manifestURLs[1].absoluteString)
+        #expect(first.version == "0.2.1")
+        #expect(second.version == "0.2.2")
+    }
+
     @Test("Rejects corrupted payload with SHA-256 mismatch")
     func rejectsChecksumMismatch() throws {
         let tempDir = try makeTempDirectory()

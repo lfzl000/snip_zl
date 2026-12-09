@@ -33,6 +33,9 @@ public final class AppSettings: ObservableObject {
         static let ocrAutoCloseAfterCopy = "extensions.ocrAutoCloseAfterCopy"
         static let ocrRecognitionLanguages = "extensions.ocrRecognitionLanguages"
         static let translateTargetLanguage = "extensions.translateTargetLanguage"
+        static let translationProvider = "extensions.translationProvider"
+        static let translationEndpoints = "extensions.translationEndpoints"
+        static let onlineTranslationModel = "extensions.onlineTranslationModel"
         static let disabledExtensionIDs = "extensions.disabledIDs"
     }
 
@@ -153,6 +156,18 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(ocrRecognitionLanguages, forKey: Keys.ocrRecognitionLanguages) }
     }
 
+    @Published public var translationProvider: TranslationProvider {
+        didSet { defaults.set(translationProvider.rawValue, forKey: Keys.translationProvider) }
+    }
+
+    @Published public var translationEndpoints: [String: String] {
+        didSet { defaults.set(translationEndpoints, forKey: Keys.translationEndpoints) }
+    }
+
+    @Published public var onlineTranslationModel: String {
+        didSet { defaults.set(onlineTranslationModel, forKey: Keys.onlineTranslationModel) }
+    }
+
     @Published public var translateTargetLanguage: String {
         didSet { defaults.set(translateTargetLanguage, forKey: Keys.translateTargetLanguage) }
     }
@@ -218,11 +233,16 @@ public final class AppSettings: ObservableObject {
             self.lastRecordingRegion = nil
         }
 
-        self.extensionManifestURL = defaults.string(forKey: Keys.extensionManifestURL)
-            ?? "https://github.com/lfzl000/snip_zl/releases/latest/download/extensions-manifest.json"
+        let savedManifestURL = defaults.string(forKey: Keys.extensionManifestURL)
+        let oldDefault = "https://github.com/lfzl000/snip_zl/releases/latest/download/extensions-manifest.json"
+        self.extensionManifestURL = savedManifestURL == oldDefault ? "" : (savedManifestURL ?? "")
         self.ocrAutoCloseAfterCopy = defaults.object(forKey: Keys.ocrAutoCloseAfterCopy) as? Bool ?? true
         self.ocrRecognitionLanguages = defaults.stringArray(forKey: Keys.ocrRecognitionLanguages)
             ?? ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
+        self.translationProvider = defaults.string(forKey: Keys.translationProvider)
+            .flatMap(TranslationProvider.init(rawValue:)) ?? .offline
+        self.translationEndpoints = defaults.dictionary(forKey: Keys.translationEndpoints) as? [String: String] ?? [:]
+        self.onlineTranslationModel = defaults.string(forKey: Keys.onlineTranslationModel) ?? "gpt-4o-mini"
         self.translateTargetLanguage = defaults.string(forKey: Keys.translateTargetLanguage) ?? "zh-Hans"
 
         let disabledRaw = defaults.stringArray(forKey: Keys.disabledExtensionIDs) ?? []
@@ -230,7 +250,8 @@ public final class AppSettings: ObservableObject {
     }
 
     public func style(for tool: AnnotationToolKind) -> ToolStylePreset {
-        toolStyles[tool] ?? ToolStylePreset()
+        if let preset = toolStyles[tool] { return preset }
+        return tool == .highlighter ? ToolStylePreset(color: .yellow) : ToolStylePreset()
     }
 
     public func updateStyle(for tool: AnnotationToolKind, mutate: (inout ToolStylePreset) -> Void) {

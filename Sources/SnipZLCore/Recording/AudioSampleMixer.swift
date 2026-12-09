@@ -145,8 +145,21 @@ public final class AudioSampleMixer {
         let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
         let isNonInterleaved = (asbd.mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0
 
+        let flags = UInt32(kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment)
+        var bufferListSize = 0
+        let sizeStatus = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+            sampleBuffer,
+            bufferListSizeNeededOut: &bufferListSize,
+            bufferListOut: nil,
+            bufferListSize: 0,
+            blockBufferAllocator: nil,
+            blockBufferMemoryAllocator: nil,
+            flags: flags,
+            blockBufferOut: nil
+        )
+        guard sizeStatus == noErr, bufferListSize >= MemoryLayout<AudioBufferList>.size else { return nil }
+
         var blockBuffer: CMBlockBuffer?
-        let bufferListSize = MemoryLayout<AudioBufferList>.size + max(0, channels - 1) * MemoryLayout<AudioBuffer>.size
         let rawList = UnsafeMutableRawPointer.allocate(
             byteCount: bufferListSize,
             alignment: MemoryLayout<AudioBufferList>.alignment
@@ -161,7 +174,7 @@ public final class AudioSampleMixer {
             bufferListSize: bufferListSize,
             blockBufferAllocator: nil,
             blockBufferMemoryAllocator: nil,
-            flags: kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+            flags: flags,
             blockBufferOut: &blockBuffer
         )
         guard status == noErr else { return nil }
