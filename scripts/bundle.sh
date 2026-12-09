@@ -3,7 +3,40 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${1:-release}"
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
+
+resolve_sign_identity() {
+    if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        echo "$SIGN_IDENTITY"
+        return
+    fi
+
+    local identities
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+    # Prefer Developer ID Application > Apple Development > any valid local codesigning cert > ad-hoc (-)
+    local match
+    match="$(echo "$identities" | grep -E '"Developer ID Application:' | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$match" ]]; then
+        echo "$match"
+        return
+    fi
+
+    match="$(echo "$identities" | grep -E '"Apple Development:' | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$match" ]]; then
+        echo "$match"
+        return
+    fi
+
+    match="$(echo "$identities" | grep -E '^\s*[0-9]+\)\s+[A-F0-9]{40}\s+"' | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$match" ]]; then
+        echo "$match"
+        return
+    fi
+
+    echo "-"
+}
+
+SIGN_IDENTITY="$(resolve_sign_identity)"
 
 if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
     export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
@@ -41,6 +74,7 @@ fi
 
 echo "==> Signing bundle (identity: $SIGN_IDENTITY)..."
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_DIR"
+codesign -dr - "$APP_DIR" 2>&1 || true
 
 echo "==> Linked dynamic libraries:"
 otool -L "$APP_DIR/Contents/MacOS/SnipZL"

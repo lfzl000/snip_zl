@@ -4,8 +4,41 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 CONFIG="${1:-release}"
 VERSION="${EXT_VERSION:-0.1.0}"
-SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 BASE_DOWNLOAD_URL="${BASE_DOWNLOAD_URL:-file://$ROOT_DIR/build/extensions}"
+
+resolve_sign_identity() {
+    if [[ -n "${SIGN_IDENTITY:-}" ]]; then
+        echo "$SIGN_IDENTITY"
+        return
+    fi
+
+    local identities
+    identities="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+
+    local match
+    match="$(echo "$identities" | grep -E '"Developer ID Application:' | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$match" ]]; then
+        echo "$match"
+        return
+    fi
+
+    match="$(echo "$identities" | grep -E '"Apple Development:' | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$match" ]]; then
+        echo "$match"
+        return
+    fi
+
+    match="$(echo "$identities" | grep -E '^\s*[0-9]+\)\s+[A-F0-9]{40}\s+"' | head -n 1 | awk '{print $2}' || true)"
+    if [[ -n "$match" ]]; then
+        echo "$match"
+        return
+    fi
+
+    echo "-"
+}
+
+SIGN_IDENTITY="$(resolve_sign_identity)"
+echo "==> Using extension signing identity: $SIGN_IDENTITY"
 
 if [[ -z "${DEVELOPER_DIR:-}" && -d "/Applications/Xcode.app/Contents/Developer" ]]; then
     export DEVELOPER_DIR="/Applications/Xcode.app/Contents/Developer"
