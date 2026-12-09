@@ -5,7 +5,7 @@ import SnipZLCore
 /// IME-safe inline text editor for text annotations:
 /// While composing CJK candidates (`hasMarkedText() == true`), Return and Escape belong strictly to the IME.
 @MainActor
-private final class IMETextAnnotationView: NSTextView {
+final class IMETextAnnotationView: NSTextView {
     var onCommit: (() -> Void)?
     var onCancelEdit: (() -> Void)?
 
@@ -35,14 +35,22 @@ private final class IMETextAnnotationView: NSTextView {
 /// Flipped (`isFlipped == true`) so coordinates match top-left CoreGraphics display space 1:1.
 @MainActor
 final class CaptureOverlayView: NSView, NSTextViewDelegate {
+    /// Optional request to re-capture the selected window with native macOS rounded corners & drop shadow.
+    struct WindowShadowExportContext {
+        let windowID: CGWindowID
+        let selectionRectPoints: CGRect
+        let scaleFactor: CGFloat
+        let annotations: [AnnotationItem]
+    }
+
     struct Delegate {
         let onDidStartSelectionOnThisDisplay: (CGDirectDisplayID) -> Void
         let onStartScrollCapture: (DisplayCaptureSnapshot, CGRect) -> Void
         let onOCRImage: (CGImage) -> Void
         let onTranslateImage: (CGImage) -> Void
-        let onCopyImage: (CGImage) -> Void
-        let onSaveImage: (CGImage, Bool) -> Void
-        let onCopyHexColor: (String) -> Void
+        let onCopyImage: (CGImage, WindowShadowExportContext?) -> Void
+        let onSaveImage: (CGImage, WindowShadowExportContext?, Bool) -> Void
+        let onCopyColorString: (String) -> Void
         let onCancelSession: () -> Void
     }
 
@@ -60,7 +68,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private enum DragMode {
         case none
-        case pendingBoxOrWindowClick(start: CGPoint, hoveredRect: CGRect)
+        case pendingBoxOrWindowClick(start: CGPoint, hoveredWindow: WindowCandidate?)
         case drawingNewSelection(start: CGPoint)
         case movingSelection(startPoint: CGPoint, initialRect: CGRect)
         case resizingSelection(handle: SelectionResizeHandle, initialRect: CGRect)
@@ -71,6 +79,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     let snapshot: DisplayCaptureSnapshot
     private let settings: AppSettings
+    private let extensionManager: ExtensionManager
     private let instantAction: InstantAction
     private let delegate: Delegate
 
@@ -85,17 +94,25 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     private var activeStrokeWidth: CGFloat = 4.0
     private var activeFontSize: CGFloat = 24.0
     private var activeFilled: Bool = false
+    private var activeCornerRadius: CGFloat = 0.0
     private var activeBackdrop: TextBackdropStyle = .shadow
 
     /// Current locked selection rectangle in display-local flipped coordinates (`nil` while hovering).
     private(set) var selectionRect: CGRect?
+    private var selectedWindowCandidate: WindowCandidate?
     private var hoveredWindow: WindowCandidate?
+    private var isOptionKeyPressed: Bool = false
     private var mouseLocation: CGPoint?
     private var isMouseInside: Bool = false
     private var dragMode: DragMode = .none
     private var draftAnnotation: AnnotationItem?
-    private var currentHexColor: String = "#000000"
+    private var currentSampledRGB: (r: UInt8, g: UInt8, b: UInt8) = (0, 0, 0)
+    private var currentColorReadout: String = "#000000"
     private var trackingArea: NSTrackingArea?
+
+    private var effectiveIncludeWindowShadow: Bool {
+        settings.includeWindowShadow != isOptionKeyPressed
+    }
 
     override var isFlipped: Bool { true }
     override var acceptsFirstResponder: Bool { true }
@@ -103,15 +120,18 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     init(
         snapshot: DisplayCaptureSnapshot,
         settings: AppSettings,
+        extensionManager: ExtensionManager,
         instantAction: InstantAction = .none,
         delegate: Delegate
     ) {
         self.snapshot = snapshot
         self.settings = settings
+        self.extensionManager = extensionManager
         self.instantAction = instantAction
         self.delegate = delegate
         super.init(frame: CGRect(origin: .zero, size: snapshot.displayBoundsCG.size))
         wantsLayer = true
+        loadPersistedStyle(for: .rectangle)
         setupToolbar()
     }
 
@@ -150,6 +170,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     func clearSelectionForInactiveDisplay() {
         commitInlineTextEditorIfNeeded()
         selectionRect = nil
+        selectedWindowCandidate = nil
         draftAnnotation = nil
         annotationStore.clear()
         activeTool = .select
@@ -159,6 +180,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     func teardown() {
         commitInlineTextEditorIfNeeded()
+        closeCustomColorPanelIfOwned()
         activeTextEditor?.removeFromSuperview()
         activeTextEditor = nil
         annotationStore.clear()
@@ -181,6 +203,9 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 onSelectColor: { [weak self] color in
                     self?.applyColor(color)
                 },
+                onPickCustomColor: { [weak self] in
+                    self?.openCustomColorPanel()
+                },
                 onSelectStrokeWidth: { [weak self] width in
                     self?.applyStrokeWidth(width)
                 },
@@ -189,6 +214,9 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 },
                 onToggleFilled: { [weak self] in
                     self?.toggleFilled()
+                },
+                onToggleCornerRadius: { [weak self] in
+                    self?.toggleCornerRadius()
                 },
                 onSelectBackdrop: { [weak self] backdrop in
                     self?.applyBackdrop(backdrop)
@@ -219,6 +247,12 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
                 }
             )
         )
+        toolbarView.updateExtensionBadges(
+            ocrInstalled: extensionManager.isInstalled(.ocr),
+            ocrEnabled: settings.isExtensionEnabled(.ocr),
+            translateInstalled: extensionManager.isInstalled(.translate),
+            translateEnabled: settings.isExtensionEnabled(.translate)
+        )
         toolbarView.isHidden = true
         addSubview(toolbarView)
     }
@@ -229,13 +263,31 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             return
         }
 
+        let selectedKind: AnnotationToolKind? = annotationStore.selectedItem.map { item in
+            switch item.geometry {
+            case .rectangle: return .rectangle
+            case .ellipse: return .ellipse
+            case .line: return .line
+            case .arrow: return .arrow
+            case .text: return .text
+            }
+        }
+
+        toolbarView.updateExtensionBadges(
+            ocrInstalled: extensionManager.isInstalled(.ocr),
+            ocrEnabled: settings.isExtensionEnabled(.ocr),
+            translateInstalled: extensionManager.isInstalled(.translate),
+            translateEnabled: settings.isExtensionEnabled(.translate)
+        )
         toolbarView.updateState(
             tool: activeTool,
+            selectedAnnotationKind: selectedKind,
             hasSelectedAnnotation: annotationStore.selectedID != nil,
             color: activeColor,
             strokeWidth: activeStrokeWidth,
             fontSize: activeFontSize,
             filled: activeFilled,
+            cornerRadius: activeCornerRadius,
             backdrop: activeBackdrop,
             canUndo: annotationStore.canUndo,
             canRedo: annotationStore.canRedo
@@ -347,7 +399,8 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         let label: String
         if let window {
             let name = window.ownerName.isEmpty ? "窗口" : window.ownerName
-            label = "\(name) · \(dimText)  (单击选中窗口 / 拖拽自由框选)"
+            let shadowHint = effectiveIncludeWindowShadow ? "含阴影" : "无阴影"
+            label = "\(name) · \(dimText) · \(shadowHint)(⌥切换)  (单击选中窗口 / 拖拽自由框选)"
         } else {
             label = "全屏 · \(dimText)  (单击选中全屏 / 拖拽自由框选)"
         }
@@ -373,7 +426,12 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         }
         ctx.restoreGState()
 
-        drawPillBadge(text: formattedDimensions(for: rect), anchorRect: rect, in: ctx)
+        var badgeText = formattedDimensions(for: rect)
+        if selectedWindowCandidate != nil {
+            let shadowHint = effectiveIncludeWindowShadow ? "含阴影" : "无阴影"
+            badgeText += " · \(shadowHint)(⌥切换)"
+        }
+        drawPillBadge(text: badgeText, anchorRect: rect, in: ctx)
     }
 
     private func drawPillBadge(text: String, anchorRect: CGRect, in ctx: CGContext) {
@@ -403,9 +461,9 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
     }
 
     private func drawLoupe(around point: CGPoint, sourceImage: CGImage, in ctx: CGContext) {
-        let loupeW: CGFloat = 124
+        let loupeW: CGFloat = 148
         let previewH: CGFloat = 100
-        let footerH: CGFloat = 34
+        let footerH: CGFloat = 46
         let totalH = previewH + footerH
 
         var lx = point.x + 20
@@ -430,7 +488,8 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         let patchRect = CGRect(x: cropX, y: cropY, width: min(25, sourceImage.width), height: min(25, sourceImage.height))
 
         let sampledRGB = samplePixelRGB(from: sourceImage, x: px, y: py)
-        currentHexColor = String(format: "#%02X%02X%02X", sampledRGB.r, sampledRGB.g, sampledRGB.b)
+        currentSampledRGB = sampledRGB
+        currentColorReadout = formattedColorReadout(sampledRGB)
 
         ctx.saveGState()
         let clipPath = CGPath(roundedRect: cardRect, cornerWidth: 8, cornerHeight: 8, transform: nil)
@@ -464,7 +523,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         ctx.setFillColor(NSColor(white: 0.08, alpha: 0.94).cgColor)
         ctx.fill(footerRect)
 
-        let swatchRect = CGRect(x: footerRect.minX + 8, y: footerRect.minY + 11, width: 12, height: 12)
+        let swatchRect = CGRect(x: footerRect.minX + 8, y: footerRect.minY + 17, width: 12, height: 12)
         ctx.setFillColor(NSColor(
             srgbRed: CGFloat(sampledRGB.r) / 255.0,
             green: CGFloat(sampledRGB.g) / 255.0,
@@ -475,13 +534,19 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         ctx.setStrokeColor(NSColor(white: 1, alpha: 0.5).cgColor)
         ctx.stroke(swatchRect)
 
-        let coordText = "(\(Int(point.x)), \(Int(point.y)))\n\(currentHexColor) · C复制"
+        let line1: String
+        if let sel = selectionRect {
+            line1 = "(\(Int(point.x)),\(Int(point.y))) \(formattedDimensions(for: sel))"
+        } else {
+            line1 = "(\(Int(point.x)), \(Int(point.y)))  Tab切格式"
+        }
+        let coordText = "\(line1)\n\(currentColorReadout)\n按 C 复制色值"
         let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.monospacedSystemFont(ofSize: 9.5, weight: .medium),
+            .font: NSFont.monospacedSystemFont(ofSize: 9.0, weight: .medium),
             .foregroundColor: NSColor.white
         ]
         NSAttributedString(string: coordText, attributes: attrs)
-            .draw(at: CGPoint(x: swatchRect.maxX + 6, y: footerRect.minY + 4))
+            .draw(at: CGPoint(x: swatchRect.maxX + 6, y: footerRect.minY + 3))
 
         ctx.restoreGState()
 
@@ -491,6 +556,15 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         ctx.addPath(clipPath)
         ctx.strokePath()
         ctx.restoreGState()
+    }
+
+    private func formattedColorReadout(_ rgb: (r: UInt8, g: UInt8, b: UInt8)) -> String {
+        switch settings.loupeColorFormat {
+        case .hex:
+            return String(format: "#%02X%02X%02X", rgb.r, rgb.g, rgb.b)
+        case .rgb:
+            return "RGB(\(rgb.r),\(rgb.g),\(rgb.b))"
+        }
     }
 
     private func samplePixelRGB(from image: CGImage, x: Int, y: Int) -> (r: UInt8, g: UInt8, b: UInt8) {
@@ -584,8 +658,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         // Case 1: No selection yet -> click selects hovered window/display, drag creates freehand box
         guard let sel = selectionRect else {
             delegate.onDidStartSelectionOnThisDisplay(snapshot.displayID)
-            let hoverRect = hoveredWindow?.frame ?? bounds
-            dragMode = .pendingBoxOrWindowClick(start: pt, hoveredRect: hoverRect)
+            dragMode = .pendingBoxOrWindowClick(start: pt, hoveredWindow: hoveredWindow)
             return
         }
 
@@ -638,6 +711,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
         // Case 6: Check selection box resize handles
         if let resizeHandle = hitTestSelectionHandle(at: pt, in: sel) {
+            selectedWindowCandidate = nil
             toolbarView.isHidden = true
             dragMode = .resizingSelection(handle: resizeHandle, initialRect: sel)
             return
@@ -656,6 +730,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
         // Case 8: Drag inside selection moves the entire selection rectangle
         if sel.contains(pt) {
+            selectedWindowCandidate = nil
             annotationStore.selectedID = nil
             toolbarView.isHidden = true
             dragMode = .movingSelection(startPoint: pt, initialRect: sel)
@@ -680,6 +755,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
         case .pendingBoxOrWindowClick(let start, _):
             if hypot(pt.x - start.x, pt.y - start.y) > 4 {
+                selectedWindowCandidate = nil
                 dragMode = .drawingNewSelection(start: start)
                 selectionRect = makeSelectionRect(from: start, to: pt, lockSquare: shiftHeld)
                 toolbarView.isHidden = true
@@ -726,11 +802,13 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         }
 
         switch dragMode {
-        case .pendingBoxOrWindowClick(_, let hoveredRect):
-            selectionRect = hoveredRect
+        case .pendingBoxOrWindowClick(_, let windowCandidate):
+            selectedWindowCandidate = windowCandidate
+            selectionRect = windowCandidate?.frame ?? bounds
             performInstantActionIfNeeded()
 
         case .drawingNewSelection:
+            selectedWindowCandidate = nil
             if let sel = selectionRect, sel.width < 6 || sel.height < 6 {
                 selectionRect = nil
             } else {
@@ -779,6 +857,14 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     // MARK: - Keyboard Handling
 
+    override func flagsChanged(with event: NSEvent) {
+        let optionNow = event.modifierFlags.contains(.option)
+        if optionNow != isOptionKeyPressed {
+            isOptionKeyPressed = optionNow
+            needsDisplay = true
+        }
+    }
+
     override func keyDown(with event: NSEvent) {
         if activeTextEditor != nil {
             return
@@ -792,9 +878,17 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             return
         }
 
-        // Copy color hex with 'C' while hovering before selection
+        // Toggle HEX / RGB loupe color format with Tab
+        if event.keyCode == UInt16(kVK_Tab), mods.isEmpty, shouldShowLoupe {
+            settings.loupeColorFormat = (settings.loupeColorFormat == .hex) ? .rgb : .hex
+            currentColorReadout = formattedColorReadout(currentSampledRGB)
+            needsDisplay = true
+            return
+        }
+
+        // Copy color string (HEX or RGB) with 'C' while hovering before selection
         if selectionRect == nil, mods.isEmpty, event.charactersIgnoringModifiers?.lowercased() == "c" {
-            delegate.onCopyHexColor(currentHexColor)
+            delegate.onCopyColorString(currentColorReadout)
             return
         }
 
@@ -876,6 +970,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             return false
         }
 
+        selectedWindowCandidate = nil
         selectionRect = sel
         refreshToolbar()
         needsDisplay = true
@@ -999,18 +1094,77 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     // MARK: - Tool & Style Updates
 
+    private func loadPersistedStyle(for tool: AnnotationToolKind) {
+        let preset = settings.style(for: tool)
+        activeColor = preset.color
+        activeStrokeWidth = preset.lineWidth
+        activeFontSize = preset.fontSize
+        activeFilled = preset.filled
+        activeCornerRadius = preset.cornerRadius
+        activeBackdrop = preset.backdrop
+    }
+
+    private func persistCurrentStyleForActiveTool() {
+        guard activeTool != .select else { return }
+        settings.updateStyle(for: activeTool) { preset in
+            preset.color = activeColor
+            preset.lineWidth = activeStrokeWidth
+            preset.fontSize = activeFontSize
+            preset.filled = activeFilled
+            preset.cornerRadius = activeCornerRadius
+            preset.backdrop = activeBackdrop
+        }
+    }
+
     private func selectTool(_ tool: AnnotationToolKind) {
         commitInlineTextEditorIfNeeded()
         activeTool = tool
         if tool != .select {
             annotationStore.selectedID = nil
+            loadPersistedStyle(for: tool)
         }
         refreshToolbar()
         needsDisplay = true
     }
 
+    private func openCustomColorPanel() {
+        let panel = NSColorPanel.shared
+        panel.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.screenSaverWindow)) + 2)
+        panel.showsAlpha = false
+        panel.color = NSColor(
+            srgbRed: activeColor.red,
+            green: activeColor.green,
+            blue: activeColor.blue,
+            alpha: activeColor.alpha
+        )
+        panel.setTarget(self)
+        panel.setAction(#selector(handleCustomColorPanelChange(_:)))
+        panel.orderFront(nil)
+    }
+
+    private func closeCustomColorPanelIfOwned() {
+        let panel = NSColorPanel.shared
+        if panel.isVisible {
+            panel.setTarget(nil)
+            panel.setAction(nil)
+            panel.orderOut(nil)
+        }
+    }
+
+    @objc private func handleCustomColorPanelChange(_ sender: NSColorPanel) {
+        guard let rgb = sender.color.usingColorSpace(.sRGB) else { return }
+        let rgba = RGBA(
+            red: Double(rgb.redComponent),
+            green: Double(rgb.greenComponent),
+            blue: Double(rgb.blueComponent),
+            alpha: 1.0
+        )
+        applyColor(rgba)
+    }
+
     private func applyColor(_ color: RGBA) {
         activeColor = color
+        persistCurrentStyleForActiveTool()
         if let editor = activeTextEditor {
             editor.textColor = NSColor(srgbRed: color.red, green: color.green, blue: color.blue, alpha: color.alpha)
             editor.insertionPointColor = editor.textColor ?? .white
@@ -1024,6 +1178,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func applyStrokeWidth(_ width: CGFloat) {
         activeStrokeWidth = width
+        persistCurrentStyleForActiveTool()
         if let selectedID = annotationStore.selectedID {
             annotationStore.updateItem(id: selectedID, recordUndo: true) { $0.lineWidth = width }
         }
@@ -1033,6 +1188,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func applyFontSize(_ size: CGFloat) {
         activeFontSize = size
+        persistCurrentStyleForActiveTool()
         if let editor = activeTextEditor {
             editor.font = NSFont(name: "PingFangSC-Medium", size: size) ?? NSFont.systemFont(ofSize: size, weight: .medium)
             resizeInlineTextEditor(editor)
@@ -1050,6 +1206,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
 
     private func toggleFilled() {
         activeFilled.toggle()
+        persistCurrentStyleForActiveTool()
         if let selectedID = annotationStore.selectedID {
             annotationStore.updateItem(id: selectedID, recordUndo: true) { item in
                 switch item.geometry {
@@ -1066,8 +1223,23 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         needsDisplay = true
     }
 
+    private func toggleCornerRadius() {
+        activeCornerRadius = (activeCornerRadius > 0.5) ? 0.0 : 8.0
+        persistCurrentStyleForActiveTool()
+        if let selectedID = annotationStore.selectedID {
+            annotationStore.updateItem(id: selectedID, recordUndo: true) { item in
+                if case .rectangle(let r, _, let filled) = item.geometry {
+                    item.geometry = .rectangle(rect: r, cornerRadius: activeCornerRadius, filled: filled)
+                }
+            }
+        }
+        refreshToolbar()
+        needsDisplay = true
+    }
+
     private func applyBackdrop(_ backdrop: TextBackdropStyle) {
         activeBackdrop = backdrop
+        persistCurrentStyleForActiveTool()
         if let editor = activeTextEditor {
             editor.backgroundColor = (backdrop == .pill)
                 ? NSColor(white: 0.08, alpha: 0.80)
@@ -1088,7 +1260,10 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         activeColor = item.color
         activeStrokeWidth = item.lineWidth
         switch item.geometry {
-        case .rectangle(_, _, let filled), .ellipse(_, let filled):
+        case .rectangle(_, let cornerRadius, let filled):
+            activeCornerRadius = cornerRadius
+            activeFilled = filled
+        case .ellipse(_, let filled):
             activeFilled = filled
         case .text(_, _, let fontSize, let backdrop):
             activeFontSize = fontSize
@@ -1129,12 +1304,26 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         )
     }
 
+    private func buildWindowShadowContextIfNeeded() -> WindowShadowExportContext? {
+        guard effectiveIncludeWindowShadow,
+              let win = selectedWindowCandidate,
+              let sel = selectionRect else {
+            return nil
+        }
+        return WindowShadowExportContext(
+            windowID: win.id,
+            selectionRectPoints: sel,
+            scaleFactor: snapshot.scaleFactor,
+            annotations: annotationStore.items
+        )
+    }
+
     private func exportAndCopy() {
         guard let rendered = renderFinalImage() else {
             delegate.onCancelSession()
             return
         }
-        delegate.onCopyImage(rendered)
+        delegate.onCopyImage(rendered, buildWindowShadowContextIfNeeded())
     }
 
     private func exportAndSave(showSavePanel: Bool) {
@@ -1142,7 +1331,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
             delegate.onCancelSession()
             return
         }
-        delegate.onSaveImage(rendered, showSavePanel)
+        delegate.onSaveImage(rendered, buildWindowShadowContextIfNeeded(), showSavePanel)
     }
 
     private func triggerScrollCapture() {
@@ -1212,7 +1401,7 @@ final class CaptureOverlayView: NSView, NSTextViewDelegate {
         case .rectangle:
             let rect = makeSelectionRect(from: start, to: current, lockSquare: shiftHeld)
             return AnnotationItem(
-                geometry: .rectangle(rect: rect, cornerRadius: 2, filled: activeFilled),
+                geometry: .rectangle(rect: rect, cornerRadius: activeCornerRadius, filled: activeFilled),
                 color: activeColor,
                 lineWidth: activeStrokeWidth
             )

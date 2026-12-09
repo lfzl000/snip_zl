@@ -11,20 +11,29 @@ public final class AppSettings: ObservableObject {
         static let includeWindowShadow = "capture.includeWindowShadow"
         static let showLoupe = "capture.showLoupe"
         static let dimensionUnit = "capture.dimensionUnit"
+        static let loupeColorFormat = "capture.loupeColorFormat"
         static let rightClickCancelsCapture = "capture.rightClickCancelsCapture"
         static let maxScrollHeightPoints = "capture.maxScrollHeightPoints"
+        static let toolStyles = "capture.toolStyles.v1"
+
         static let playSoundFeedback = "general.playSoundFeedback"
+        static let menuBarIconStyle = "general.menuBarIconStyle"
+        static let completionNoticeStyle = "general.completionNoticeStyle"
 
         static let recordingFrameRate = "recording.frameRate"
         static let recordingCodec = "recording.codec"
+        static let recordingContainer = "recording.container"
         static let recordingShowsCursor = "recording.showsCursor"
         static let recordingCountdown = "recording.countdownSeconds"
         static let recordingAudio = "recording.audioSelection"
         static let postRecordingAction = "recording.postAction"
+        static let lastRecordingRegion = "recording.lastRegion.v1"
 
         static let extensionManifestURL = "extensions.manifestURL"
         static let ocrAutoCloseAfterCopy = "extensions.ocrAutoCloseAfterCopy"
+        static let ocrRecognitionLanguages = "extensions.ocrRecognitionLanguages"
         static let translateTargetLanguage = "extensions.translateTargetLanguage"
+        static let disabledExtensionIDs = "extensions.disabledIDs"
     }
 
     private let defaults: UserDefaults
@@ -57,6 +66,10 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(dimensionUnit.rawValue, forKey: Keys.dimensionUnit) }
     }
 
+    @Published public var loupeColorFormat: LoupeColorFormat {
+        didSet { defaults.set(loupeColorFormat.rawValue, forKey: Keys.loupeColorFormat) }
+    }
+
     @Published public var rightClickCancelsCapture: Bool {
         didSet { defaults.set(rightClickCancelsCapture, forKey: Keys.rightClickCancelsCapture) }
     }
@@ -65,8 +78,25 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(maxScrollHeightPoints, forKey: Keys.maxScrollHeightPoints) }
     }
 
+    @Published public var toolStyles: [AnnotationToolKind: ToolStylePreset] {
+        didSet {
+            let raw = Dictionary(uniqueKeysWithValues: toolStyles.map { ($0.key.rawValue, $0.value) })
+            if let data = try? JSONEncoder().encode(raw) {
+                defaults.set(data, forKey: Keys.toolStyles)
+            }
+        }
+    }
+
     @Published public var playSoundFeedback: Bool {
         didSet { defaults.set(playSoundFeedback, forKey: Keys.playSoundFeedback) }
+    }
+
+    @Published public var menuBarIconStyle: MenuBarIconStyle {
+        didSet { defaults.set(menuBarIconStyle.rawValue, forKey: Keys.menuBarIconStyle) }
+    }
+
+    @Published public var completionNoticeStyle: CompletionNoticeStyle {
+        didSet { defaults.set(completionNoticeStyle.rawValue, forKey: Keys.completionNoticeStyle) }
     }
 
     @Published public var recordingFrameRate: RecordingFrameRate {
@@ -75,6 +105,10 @@ public final class AppSettings: ObservableObject {
 
     @Published public var recordingCodec: RecordingCodec {
         didSet { defaults.set(recordingCodec.rawValue, forKey: Keys.recordingCodec) }
+    }
+
+    @Published public var recordingContainer: RecordingContainer {
+        didSet { defaults.set(recordingContainer.rawValue, forKey: Keys.recordingContainer) }
     }
 
     @Published public var recordingShowsCursor: Bool {
@@ -97,6 +131,16 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(postRecordingAction.rawValue, forKey: Keys.postRecordingAction) }
     }
 
+    @Published public var lastRecordingRegion: SavedRecordingRegion? {
+        didSet {
+            if let region = lastRecordingRegion, let data = try? JSONEncoder().encode(region) {
+                defaults.set(data, forKey: Keys.lastRecordingRegion)
+            } else {
+                defaults.removeObject(forKey: Keys.lastRecordingRegion)
+            }
+        }
+    }
+
     @Published public var extensionManifestURL: String {
         didSet { defaults.set(extensionManifestURL, forKey: Keys.extensionManifestURL) }
     }
@@ -105,8 +149,18 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(ocrAutoCloseAfterCopy, forKey: Keys.ocrAutoCloseAfterCopy) }
     }
 
+    @Published public var ocrRecognitionLanguages: [String] {
+        didSet { defaults.set(ocrRecognitionLanguages, forKey: Keys.ocrRecognitionLanguages) }
+    }
+
     @Published public var translateTargetLanguage: String {
         didSet { defaults.set(translateTargetLanguage, forKey: Keys.translateTargetLanguage) }
+    }
+
+    @Published public var disabledExtensionIDs: Set<ExtensionID> {
+        didSet {
+            defaults.set(disabledExtensionIDs.map(\.rawValue), forKey: Keys.disabledExtensionIDs)
+        }
     }
 
     public init(defaults: UserDefaults = .standard) {
@@ -122,12 +176,30 @@ public final class AppSettings: ObservableObject {
         self.includeWindowShadow = defaults.object(forKey: Keys.includeWindowShadow) as? Bool ?? false
         self.showLoupe = defaults.object(forKey: Keys.showLoupe) as? Bool ?? true
         self.dimensionUnit = DimensionUnit(rawValue: defaults.string(forKey: Keys.dimensionUnit) ?? "") ?? .points
+        self.loupeColorFormat = LoupeColorFormat(rawValue: defaults.string(forKey: Keys.loupeColorFormat) ?? "") ?? .hex
         self.rightClickCancelsCapture = defaults.object(forKey: Keys.rightClickCancelsCapture) as? Bool ?? true
         self.maxScrollHeightPoints = defaults.object(forKey: Keys.maxScrollHeightPoints) as? Int ?? 20_000
+
+        if let styleData = defaults.data(forKey: Keys.toolStyles),
+           let decoded = try? JSONDecoder().decode([String: ToolStylePreset].self, from: styleData) {
+            var mapped: [AnnotationToolKind: ToolStylePreset] = [:]
+            for (k, v) in decoded {
+                if let kind = AnnotationToolKind(rawValue: k) {
+                    mapped[kind] = v
+                }
+            }
+            self.toolStyles = mapped
+        } else {
+            self.toolStyles = [:]
+        }
+
         self.playSoundFeedback = defaults.object(forKey: Keys.playSoundFeedback) as? Bool ?? true
+        self.menuBarIconStyle = MenuBarIconStyle(rawValue: defaults.string(forKey: Keys.menuBarIconStyle) ?? "") ?? .viewfinder
+        self.completionNoticeStyle = CompletionNoticeStyle(rawValue: defaults.string(forKey: Keys.completionNoticeStyle) ?? "") ?? .toastHUD
 
         self.recordingFrameRate = RecordingFrameRate(rawValue: defaults.integer(forKey: Keys.recordingFrameRate)) ?? .fps60
         self.recordingCodec = RecordingCodec(rawValue: defaults.string(forKey: Keys.recordingCodec) ?? "") ?? .h264
+        self.recordingContainer = RecordingContainer(rawValue: defaults.string(forKey: Keys.recordingContainer) ?? "") ?? .mp4
         self.recordingShowsCursor = defaults.object(forKey: Keys.recordingShowsCursor) as? Bool ?? true
         self.recordingCountdown = defaults.object(forKey: Keys.recordingCountdown) as? Int ?? 3
 
@@ -139,10 +211,44 @@ public final class AppSettings: ObservableObject {
         }
 
         self.postRecordingAction = PostRecordingAction(rawValue: defaults.string(forKey: Keys.postRecordingAction) ?? "") ?? .openTrimmer
+        if let regionData = defaults.data(forKey: Keys.lastRecordingRegion),
+           let decodedRegion = try? JSONDecoder().decode(SavedRecordingRegion.self, from: regionData) {
+            self.lastRecordingRegion = decodedRegion
+        } else {
+            self.lastRecordingRegion = nil
+        }
+
         self.extensionManifestURL = defaults.string(forKey: Keys.extensionManifestURL)
             ?? "https://github.com/lfzl000/snip_zl/releases/latest/download/extensions-manifest.json"
         self.ocrAutoCloseAfterCopy = defaults.object(forKey: Keys.ocrAutoCloseAfterCopy) as? Bool ?? true
+        self.ocrRecognitionLanguages = defaults.stringArray(forKey: Keys.ocrRecognitionLanguages)
+            ?? ["zh-Hans", "zh-Hant", "en-US", "ja-JP", "ko-KR"]
         self.translateTargetLanguage = defaults.string(forKey: Keys.translateTargetLanguage) ?? "zh-Hans"
+
+        let disabledRaw = defaults.stringArray(forKey: Keys.disabledExtensionIDs) ?? []
+        self.disabledExtensionIDs = Set(disabledRaw.compactMap(ExtensionID.init(rawValue:)))
+    }
+
+    public func style(for tool: AnnotationToolKind) -> ToolStylePreset {
+        toolStyles[tool] ?? ToolStylePreset()
+    }
+
+    public func updateStyle(for tool: AnnotationToolKind, mutate: (inout ToolStylePreset) -> Void) {
+        var preset = style(for: tool)
+        mutate(&preset)
+        toolStyles[tool] = preset
+    }
+
+    public func isExtensionEnabled(_ id: ExtensionID) -> Bool {
+        !disabledExtensionIDs.contains(id)
+    }
+
+    public func setExtensionEnabled(_ id: ExtensionID, enabled: Bool) {
+        if enabled {
+            disabledExtensionIDs.remove(id)
+        } else {
+            disabledExtensionIDs.insert(id)
+        }
     }
 
     /// Generates an output file name from the configured naming template.

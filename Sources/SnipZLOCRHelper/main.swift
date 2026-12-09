@@ -96,9 +96,35 @@ struct SnipZLOCRHelperMain {
             return lhs.boundingBox.minX < rhs.boundingBox.minX
         }
 
-        let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
+        var lines: [String] = []
+        var blocks: [OCRTextBlock] = []
+        lines.reserveCapacity(sorted.count)
+        blocks.reserveCapacity(sorted.count)
+
+        for (idx, obs) in sorted.enumerated() {
+            guard let text = obs.topCandidates(1).first?.string else { continue }
+            lines.append(text)
+            let box = obs.boundingBox // Vision normalized bottom-left origin
+            blocks.append(
+                OCRTextBlock(
+                    id: idx,
+                    text: text,
+                    x: Double(box.minX),
+                    y: Double(max(0, 1.0 - box.maxY)),
+                    width: Double(box.width),
+                    height: Double(box.height)
+                )
+            )
+        }
+
         let rawText = lines.joined(separator: "\n")
         let mergedText = OCRTextPostProcessor.mergeLines(lines)
-        return OCRResponse(ok: true, rawText: rawText, mergedText: mergedText, lineCount: lines.count)
+        return OCRResponse(
+            ok: true,
+            rawText: rawText,
+            mergedText: mergedText,
+            lineCount: lines.count,
+            blocks: blocks
+        )
     }
 }

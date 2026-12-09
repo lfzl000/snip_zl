@@ -21,11 +21,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var wakeObserver: NSObjectProtocol?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        EphemeralToastHUD.noticeStyleProvider = { [weak self] in
+            self?.settings.completionNoticeStyle ?? .toastHUD
+        }
+
+        extensionWorkflow.onRequestRecapture = { [weak self] wantsTranslate in
+            self?.startExtensionFlow(wantsTranslate ? .translate : .ocr)
+        }
+
         hotkeyManager.onActionTriggered = { [weak self] action in
             self?.handleHotkeyAction(action)
         }
 
         menuBarController = MenuBarController(
+            settings: settings,
             sessionManager: sessionManager,
             hotkeyManager: hotkeyManager,
             extensionManager: extensionManager,
@@ -35,7 +44,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 quickOCR: { [weak self] in self?.startExtensionFlow(.ocr) },
                 quickTranslate: { [weak self] in self?.startExtensionFlow(.translate) },
                 toggleRecording: { [weak self] in self?.toggleRecordingFlow() },
+                togglePauseRecording: { [weak self] in self?.recordingController?.togglePause() },
+                discardRecording: { [weak self] in self?.recordingController?.cancelAndDiscardRecording() },
                 openVideoTrimmer: { [weak self] in self?.openLocalVideoForTrimming() },
+                openRecentRecordingTrimmer: { [weak self] url in self?.openVideoInTrimmer(url: url, isTemporary: true) },
                 openExtensions: { [weak self] in self?.openSettings(initialTab: .extensions) },
                 openSettings: { [weak self] in self?.openSettings(initialTab: .general) },
                 openPermissions: { [weak self] in self?.openSettings(initialTab: .permissions) },
@@ -117,6 +129,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let controller = CaptureSessionController(
             mode: mode,
             settings: settings,
+            extensionManager: extensionManager,
             sessionManager: sessionManager,
             onOCRImage: { [weak self] cgImage in
                 self?.extensionWorkflow.runOCR(on: cgImage, autoTranslate: false)
@@ -140,6 +153,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startExtensionFlow(_ extensionID: ExtensionID) {
+        if !settings.isExtensionEnabled(extensionID) {
+            EphemeralToastHUD.show("扩展「\(extensionID.displayName)」已被禁用，可在设置 → 扩展与资源中重新开启", forceHUD: true)
+            openSettings(initialTab: .extensions)
+            return
+        }
         let required = (extensionID == .translate) ? [ExtensionID.ocr, .translate] : [.ocr]
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -171,6 +189,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings,
             sessionManager: sessionManager,
             hotkeyManager: hotkeyManager,
+            onElapsedSecondsChanged: { [weak self] seconds in
+                self?.menuBarController?.updateRecordingElapsedSeconds(seconds)
+            },
             onFinished: { [weak self] in
                 self?.sessionManager.endCurrentSession()
             }
@@ -196,11 +217,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        openVideoInTrimmer(url: url, isTemporary: false)
+    }
 
+    private func openVideoInTrimmer(url: URL, isTemporary: Bool) {
         standaloneTrimmerController?.close()
         let controller = VideoTrimmerWindowController(
             videoURL: url,
-            isTemporaryRecording: false,
+            isTemporaryRecording: isTemporary,
             settings: settings,
             onClose: { [weak self] in
                 self?.standaloneTrimmerController = nil

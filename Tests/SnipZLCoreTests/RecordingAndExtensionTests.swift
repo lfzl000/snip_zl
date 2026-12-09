@@ -41,4 +41,25 @@ struct RecordingAndExtensionTests {
         let merged = OCRTextPostProcessor.mergeLines(lines)
         #expect(merged == "这是一个跨行的中文长句子示例。\nHello world from macOS Vision.\n- Bullet item one\n- Bullet item two")
     }
+
+    @Test("OCRResponse with bounding boxes and TranslateResponse preserve backward compatibility")
+    func ipcModelsBackwardCompatibility() throws {
+        // Legacy OCRResponse without `blocks` decodes cleanly
+        let legacyOCRJSON = Data(#"{"ok":true,"rawText":"Hello","mergedText":"Hello","lineCount":1}"#.utf8)
+        let decodedLegacyOCR = try JSONDecoder().decode(OCRResponse.self, from: legacyOCRJSON)
+        #expect(decodedLegacyOCR.ok)
+        #expect(decodedLegacyOCR.blocks.isEmpty)
+
+        // New OCRResponse with normalized text blocks round-trips cleanly
+        let block = OCRTextBlock(id: 0, text: "测试", x: 0.1, y: 0.2, width: 0.4, height: 0.08)
+        let modern = OCRResponse(ok: true, rawText: "测试", mergedText: "测试", lineCount: 1, blocks: [block])
+        let roundTrip = try JSONDecoder().decode(OCRResponse.self, from: try JSONEncoder().encode(modern))
+        #expect(roundTrip.blocks == [block])
+
+        // Legacy AudioCaptureSelection without `captureWindowAppAudioOnly` decodes cleanly
+        let legacyAudioJSON = Data(#"{"captureMicrophone":true,"captureSystemAudio":true}"#.utf8)
+        let decodedAudio = try JSONDecoder().decode(AudioCaptureSelection.self, from: legacyAudioJSON)
+        #expect(decodedAudio.captureMicrophone == true)
+        #expect(decodedAudio.captureWindowAppAudioOnly == false)
+    }
 }

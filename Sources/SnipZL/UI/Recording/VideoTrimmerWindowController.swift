@@ -1,6 +1,7 @@
 import AppKit
 import AVFoundation
 import AVKit
+import Carbon
 import SnipZLCore
 import SwiftUI
 import UniformTypeIdentifiers
@@ -47,6 +48,20 @@ private struct CleanVideoPlayerView: NSViewRepresentable {
     }
 }
 
+private enum TrimHandleSelection: Equatable {
+    case none
+    case start
+    case end
+
+    var hintLabel: String {
+        switch self {
+        case .none: return "←/→ 跳转播放头（点击起点/终点滑块后可微调 ±0.1s，⇧ ±1.0s）"
+        case .start: return "已选中起点滑块：←/→ 微调 ±0.1s，⇧+←/→ 调整 ±1.0s"
+        case .end: return "已选中终点滑块：←/→ 微调 ±0.1s，⇧+←/→ 调整 ±1.0s"
+        }
+    }
+}
+
 @MainActor
 private final class VideoTrimmerModel: ObservableObject {
     let sourceURL: URL
@@ -61,15 +76,20 @@ private final class VideoTrimmerModel: ObservableObject {
     @Published var currentTime: Double = 0
     @Published var isPlaying: Bool = false
     @Published var filmstrip: [NSImage] = []
+    @Published var activeHandle: TrimHandleSelection = .none
+    @Published var exportContainer: RecordingContainer
     @Published var isExporting: Bool = false
+    @Published var exportProgress: Double = 0
     @Published var statusMessage: String?
     @Published var hasSaved: Bool = false
+    @Published var lastExportedURL: URL?
 
     private var timeObserver: Any?
 
-    init(sourceURL: URL, isTemporaryRecording: Bool) {
+    init(sourceURL: URL, isTemporaryRecording: Bool, defaultContainer: RecordingContainer) {
         self.sourceURL = sourceURL
         self.isTemporaryRecording = isTemporaryRecording
+        self.exportContainer = defaultContainer
         self.player = AVPlayer(url: sourceURL)
         installTimeObserver()
         loadAsset()
@@ -144,6 +164,17 @@ private final class VideoTrimmerModel: ObservableObject {
         seek(to: clamped)
     }
 
+    func nudgeByArrowKey(deltaSeconds: Double) {
+        switch activeHandle {
+        case .start:
+            setStart(startTime + deltaSeconds)
+        case .end:
+            setEnd(endTime + deltaSeconds)
+        case .none:
+            seek(to: currentTime + deltaSeconds)
+        }
+    }
+
     func teardown() {
         player.pause()
         isPlaying = false
@@ -160,6 +191,7 @@ private struct VideoTrimmerView: View {
     @ObservedObject var model: VideoTrimmerModel
     let onSave: (Bool) -> Void
     let onCopyFile: () -> Void
+    let onRevealInFinder: (URL) -> Void
     let onDiscard: () -> Void
 
     var body: some View {
@@ -188,7 +220,7 @@ private struct VideoTrimmerView: View {
                 .background(Color.black)
 
             // Filmstrip Timeline + Trim Handles
-            VStack(spacing: 10) {
+            VStack(spacing: 8) {
                 FilmstripTimelineView(model: model)
                     .frame(height: 58)
 
@@ -209,12 +241,14 @@ private struct VideoTrimmerView: View {
                     Divider().frame(height: 16)
 
                     Button("设为起点 (I)") {
+                        model.activeHandle = .start
                         model.setStart(model.currentTime)
                     }
                     .controlSize(.small)
                     .keyboardShortcut("i", modifiers: [])
 
                     Button("设为终点 (O)") {
+                        model.activeHandle = .end
                         model.setEnd(model.currentTime)
                     }
                     .controlSize(.small)
@@ -228,10 +262,35 @@ private struct VideoTrimmerView: View {
 
                     Spacer()
 
-                    if let status = model.statusMessage {
+                    Text(model.activeHandle.hintLabel)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+
+                if let exportedURL = model.lastExportedURL {
+                    HStack(spacing: 8) {
+                        Image(systemName: "checkmark.circle.fill")
+                            .foregroundStyle(.green)
+                        Text("已导出：\(exportedURL.lastPathComponent)")
+                            .font(.caption)
+                        Spacer()
+                        Button("在 Finder 中显示") {
+                            onRevealInFinder(exportedURL)
+                        }
+                        .controlSize(.small)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.green.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                } else if let status = model.statusMessage {
+                    HStack {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
                         Text(status)
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        Spacer()
                     }
                 }
 
@@ -239,18 +298,27 @@ private struct VideoTrimmerView: View {
 
                 // Export Action Bar
                 HStack(spacing: 10) {
-                    Button("丢弃关闭", role: .destructive) {
+                    Button(model.hasSaved ? "完成关闭" : "丢弃关闭", role: model.hasSaved ? nil : .destructive) {
                         onDiscard()
                     }
+                    .disabled(model.isExporting)
+
+                    Picker("格式", selection: $model.exportContainer) {
+                        Text("MP4").tag(RecordingContainer.mp4)
+                        Text("MOV").tag(RecordingContainer.mov)
+                    }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 104)
                     .disabled(model.isExporting)
 
                     Spacer()
 
                     if model.isExporting {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text("正在无损导出…")
-                            .font(.caption)
+                        ProgressView(value: model.exportProgress)
+                            .frame(width: 90)
+                        Text("\(Int((model.exportProgress * 100).rounded()))%")
+                            .font(.caption.monospacedDigit())
                             .foregroundStyle(.secondary)
                     }
 
@@ -266,7 +334,7 @@ private struct VideoTrimmerView: View {
                     .disabled(model.isExporting)
                     .keyboardShortcut("s", modifiers: [.command, .shift])
 
-                    Button("保存 MP4") {
+                    Button("保存 \(model.exportContainer.fileExtension.uppercased())") {
                         onSave(false)
                     }
                     .buttonStyle(.borderedProminent)
@@ -277,7 +345,7 @@ private struct VideoTrimmerView: View {
             .padding(14)
             .background(Color(nsColor: .windowBackgroundColor))
         }
-        .frame(minWidth: 720, minHeight: 520)
+        .frame(minWidth: 740, minHeight: 540)
     }
 }
 
@@ -291,7 +359,7 @@ private struct FilmstripTimelineView: View {
             let startX = CGFloat(model.startTime / dur) * totalW
             let endX = CGFloat(model.endTime / dur) * totalW
             let playX = CGFloat(model.currentTime / dur) * totalW
-            let handleW: CGFloat = 12
+            let handleW: CGFloat = 14
 
             ZStack(alignment: .leading) {
                 // Keyframe thumbnails strip
@@ -337,7 +405,11 @@ private struct FilmstripTimelineView: View {
 
                 // Left handle drag target
                 RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.yellow)
+                    .fill(model.activeHandle == .start ? Color.orange : Color.yellow)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(model.activeHandle == .start ? Color.white : Color.clear, lineWidth: 1.5)
+                    )
                     .overlay(
                         Image(systemName: "chevron.compact.left")
                             .font(.caption.bold())
@@ -348,6 +420,7 @@ private struct FilmstripTimelineView: View {
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
+                                model.activeHandle = .start
                                 let sec = Double(value.location.x / totalW) * dur
                                 model.setStart(sec)
                             }
@@ -355,7 +428,11 @@ private struct FilmstripTimelineView: View {
 
                 // Right handle drag target
                 RoundedRectangle(cornerRadius: 4)
-                    .fill(Color.yellow)
+                    .fill(model.activeHandle == .end ? Color.orange : Color.yellow)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 4)
+                            .stroke(model.activeHandle == .end ? Color.white : Color.clear, lineWidth: 1.5)
+                    )
                     .overlay(
                         Image(systemName: "chevron.compact.right")
                             .font(.caption.bold())
@@ -366,6 +443,7 @@ private struct FilmstripTimelineView: View {
                     .gesture(
                         DragGesture(minimumDistance: 0)
                             .onChanged { value in
+                                model.activeHandle = .end
                                 let sec = Double(value.location.x / totalW) * dur
                                 model.setEnd(sec)
                             }
@@ -375,6 +453,7 @@ private struct FilmstripTimelineView: View {
             .gesture(
                 DragGesture(minimumDistance: 0)
                     .onChanged { value in
+                        model.activeHandle = .none
                         let sec = Double(value.location.x / totalW) * dur
                         model.seek(to: sec)
                     }
@@ -389,7 +468,8 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
     private let model: VideoTrimmerModel
     private let settings: AppSettings
     private let onClose: () -> Void
-    private var lastExportedURL: URL?
+    private var keyMonitor: Any?
+    private var isForceClosing = false
 
     init(
         videoURL: URL,
@@ -397,12 +477,16 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
         settings: AppSettings,
         onClose: @escaping () -> Void
     ) {
-        self.model = VideoTrimmerModel(sourceURL: videoURL, isTemporaryRecording: isTemporaryRecording)
+        self.model = VideoTrimmerModel(
+            sourceURL: videoURL,
+            isTemporaryRecording: isTemporaryRecording,
+            defaultContainer: settings.recordingContainer
+        )
         self.settings = settings
         self.onClose = onClose
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 780, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 780, height: 580),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: true
@@ -418,9 +502,13 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
             model: model,
             onSave: { [weak self] saveAs in self?.exportVideo(saveAs: saveAs, copyToPasteboard: false) },
             onCopyFile: { [weak self] in self?.exportVideo(saveAs: false, copyToPasteboard: true) },
+            onRevealInFinder: { url in
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            },
             onDiscard: { [weak self] in self?.confirmDiscardAndClose() }
         )
         window.contentViewController = NSHostingController(rootView: view)
+        installArrowKeyMonitor()
     }
 
     @available(*, unavailable)
@@ -428,18 +516,36 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
+    private func installArrowKeyMonitor() {
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, let win = self.window, event.window === win else {
+                return event
+            }
+            let code = Int(event.keyCode)
+            guard code == kVK_LeftArrow || code == kVK_RightArrow else {
+                return event
+            }
+            let step: Double = event.modifierFlags.contains(.shift) ? 1.0 : 0.1
+            let delta = (code == kVK_RightArrow) ? step : -step
+            self.model.nudgeByArrowKey(deltaSeconds: delta)
+            return nil
+        }
+    }
+
     private func exportVideo(saveAs: Bool, copyToPasteboard: Bool) {
         guard !model.isExporting else { return }
 
+        let container = model.exportContainer
+        let ext = container.fileExtension
         let defaultDir = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
-        let defaultName = settings.makeFileName(type: "recording", fileExtension: "mp4")
+        let defaultName = settings.makeFileName(type: "recording", fileExtension: ext)
 
         let destinationURL: URL
         if saveAs {
             let panel = NSSavePanel()
             panel.directoryURL = defaultDir
             panel.nameFieldStringValue = defaultName
-            panel.allowedContentTypes = [.mpeg4Movie]
+            panel.allowedContentTypes = container == .mov ? [.quickTimeMovie, .mpeg4Movie] : [.mpeg4Movie, .quickTimeMovie]
             panel.canCreateDirectories = true
             guard panel.runModal() == .OK, let chosen = panel.url else { return }
             destinationURL = chosen
@@ -448,25 +554,30 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
             destinationURL = uniqueURL(in: defaultDir, fileName: defaultName)
         }
 
+        let resolvedContainer: RecordingContainer = destinationURL.pathExtension.lowercased() == "mov" ? .mov : container
+
         model.isExporting = true
+        model.exportProgress = 0
         model.statusMessage = nil
 
         let src = model.sourceURL
         let start = model.startTime
         let end = model.endTime
         let fullRange = model.isFullRange
+        let sameContainer = src.pathExtension.lowercased() == destinationURL.pathExtension.lowercased()
 
         Task { @MainActor [weak self] in
             guard let self else { return }
             defer { self.model.isExporting = false }
             do {
                 let finalURL: URL
-                if fullRange {
-                    // Instant zero-reencode file copy when full duration is kept
+                if fullRange && sameContainer {
+                    // Instant zero-reencode file copy when full duration & same container are kept
                     if FileManager.default.fileExists(atPath: destinationURL.path) {
                         try? FileManager.default.removeItem(at: destinationURL)
                     }
                     try FileManager.default.copyItem(at: src, to: destinationURL)
+                    self.model.exportProgress = 1.0
                     finalURL = destinationURL
                 } else {
                     finalURL = try await VideoTrimExporter.trimVideo(
@@ -474,12 +585,18 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
                         startSeconds: start,
                         endSeconds: end,
                         outputURL: destinationURL,
-                        preferPassthrough: true
+                        container: resolvedContainer,
+                        preferPassthrough: true,
+                        onProgress: { [weak self] frac in
+                            Task { @MainActor in
+                                self?.model.exportProgress = frac
+                            }
+                        }
                     )
                 }
 
                 self.model.hasSaved = true
-                self.lastExportedURL = finalURL
+                self.model.lastExportedURL = finalURL
 
                 if copyToPasteboard {
                     let pb = NSPasteboard.general
@@ -489,29 +606,43 @@ final class VideoTrimmerWindowController: NSWindowController, NSWindowDelegate {
                 } else {
                     EphemeralToastHUD.show("已导出视频 \(finalURL.lastPathComponent)")
                 }
-                self.close()
             } catch {
                 self.model.statusMessage = error.localizedDescription
             }
         }
     }
 
-    private func confirmDiscardAndClose() {
-        if model.isTemporaryRecording && !model.hasSaved {
-            let alert = NSAlert()
-            alert.messageText = "丢弃未保存的录屏？"
-            alert.informativeText = "关闭后将删除本次临时录屏文件并释放空间。"
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "丢弃并关闭")
-            alert.addButton(withTitle: "取消")
-            if alert.runModal() != .alertFirstButtonReturn {
-                return
-            }
+    private func promptDiscardConfirmation() -> Bool {
+        guard model.isTemporaryRecording && !model.hasSaved else {
+            return true
         }
+        let alert = NSAlert()
+        alert.messageText = "丢弃未保存的录屏？"
+        alert.informativeText = "关闭后将删除本次临时录屏文件并释放空间。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "丢弃并关闭")
+        alert.addButton(withTitle: "取消")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func confirmDiscardAndClose() {
+        guard promptDiscardConfirmation() else { return }
+        isForceClosing = true
         close()
     }
 
+    /// Guards the red title-bar close button (`✕`) against accidental loss of unsaved recordings (PRD §4.10.3).
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if isForceClosing { return true }
+        if model.isExporting { return false }
+        return promptDiscardConfirmation()
+    }
+
     func windowWillClose(_ notification: Notification) {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
         model.teardown()
         if model.isTemporaryRecording {
             try? FileManager.default.removeItem(at: model.sourceURL)

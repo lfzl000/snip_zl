@@ -1,6 +1,7 @@
 import AppKit
 import SnipZLCore
 import UniformTypeIdentifiers
+import UserNotifications
 
 /// Orchestrates multi-display frozen screenshot capture, interactive region/window selection,
 /// vector annotations, manual scrolling capture transition, Retina export, and strict zero-leak teardown.
@@ -33,6 +34,7 @@ final class CaptureSessionController {
 
     private let mode: Mode
     private let settings: AppSettings
+    private let extensionManager: ExtensionManager
     private let sessionManager: SessionManager
     private let onOCRImage: (CGImage) -> Void
     private let onTranslateImage: (CGImage) -> Void
@@ -47,6 +49,7 @@ final class CaptureSessionController {
     init(
         mode: Mode,
         settings: AppSettings,
+        extensionManager: ExtensionManager,
         sessionManager: SessionManager,
         onOCRImage: @escaping (CGImage) -> Void,
         onTranslateImage: @escaping (CGImage) -> Void,
@@ -54,6 +57,7 @@ final class CaptureSessionController {
     ) {
         self.mode = mode
         self.settings = settings
+        self.extensionManager = extensionManager
         self.sessionManager = sessionManager
         self.onOCRImage = onOCRImage
         self.onTranslateImage = onTranslateImage
@@ -91,6 +95,7 @@ final class CaptureSessionController {
             let view = CaptureOverlayView(
                 snapshot: snapshot,
                 settings: settings,
+                extensionManager: extensionManager,
                 instantAction: mode.instantAction,
                 delegate: CaptureOverlayView.Delegate(
                     onDidStartSelectionOnThisDisplay: { [weak self] activeDisplayID in
@@ -107,14 +112,14 @@ final class CaptureSessionController {
                         self?.finishSession()
                         self?.onTranslateImage(cgImage)
                     },
-                    onCopyImage: { [weak self] cgImage in
-                        self?.handleCopyImage(cgImage)
+                    onCopyImage: { [weak self] cgImage, shadowCtx in
+                        self?.handleCopyImage(cgImage, shadowContext: shadowCtx)
                     },
-                    onSaveImage: { [weak self] cgImage, showSavePanel in
-                        self?.handleSaveImage(cgImage, showSavePanel: showSavePanel)
+                    onSaveImage: { [weak self] cgImage, shadowCtx, showSavePanel in
+                        self?.handleSaveImage(cgImage, shadowContext: shadowCtx, showSavePanel: showSavePanel)
                     },
-                    onCopyHexColor: { [weak self] hex in
-                        self?.handleCopyHexColor(hex)
+                    onCopyColorString: { [weak self] colorText in
+                        self?.handleCopyHexColor(colorText)
                     },
                     onCancelSession: { [weak self] in
                         self?.finishSession()
@@ -178,11 +183,13 @@ final class CaptureSessionController {
 
         let resultWindow = ScrollResultWindowController(
             image: longImage,
+            settings: settings,
+            extensionManager: extensionManager,
             onCopy: { [weak self] img in
-                self?.handleCopyImage(img)
+                self?.handleCopyImage(img, shadowContext: nil)
             },
             onSave: { [weak self] img, saveAs in
-                self?.handleSaveImage(img, showSavePanel: saveAs)
+                self?.handleSaveImage(img, shadowContext: nil, showSavePanel: saveAs)
             },
             onOCR: { [weak self] img in
                 self?.finishSession()
@@ -204,7 +211,69 @@ final class CaptureSessionController {
 
     // MARK: - Export Actions
 
-    private func handleCopyImage(_ cgImage: CGImage) {
+    private func resolveExportImage(
+        fallback: CGImage,
+        shadowContext: CaptureOverlayView.WindowShadowExportContext?
+    ) async -> CGImage {
+        guard let shadowContext else { return fallback }
+        guard let shadowCapture = await ScreenSnapshotService.captureSingleWindowWithShadow(
+            windowID: shadowContext.windowID,
+            scaleFactor: shadowContext.scaleFactor
+        ) else {
+            return fallback
+        }
+
+        guard !shadowContext.annotations.isEmpty else {
+            return shadowCapture.image
+        }
+
+        // Translate screen-space annotations into the window's padded shadow canvas coordinates
+        let dx = shadowCapture.windowRectInImagePoints.minX - shadowContext.selectionRectPoints.minX
+        let dy = shadowCapture.windowRectInImagePoints.minY - shadowContext.selectionRectPoints.minY
+        let shiftedAnnotations: [AnnotationItem] = shadowContext.annotations.map { item in
+            var copy = item
+            switch item.geometry {
+            case .rectangle(let r, let cr, let filled):
+                copy.geometry = .rectangle(rect: r.offsetBy(dx: dx, dy: dy), cornerRadius: cr, filled: filled)
+            case .ellipse(let r, let filled):
+                copy.geometry = .ellipse(rect: r.offsetBy(dx: dx, dy: dy), filled: filled)
+            case .line(let a, let b):
+                copy.geometry = .line(start: CGPoint(x: a.x + dx, y: a.y + dy), end: CGPoint(x: b.x + dx, y: b.y + dy))
+            case .arrow(let a, let b):
+                copy.geometry = .arrow(start: CGPoint(x: a.x + dx, y: a.y + dy), end: CGPoint(x: b.x + dx, y: b.y + dy))
+            case .text(let origin, let text, let size, let backdrop):
+                copy.geometry = .text(origin: CGPoint(x: origin.x + dx, y: origin.y + dy), content: text, fontSize: size, backdrop: backdrop)
+            }
+            return copy
+        }
+
+        return AnnotationRenderer.renderCroppedExport(
+            sourceImage: shadowCapture.image,
+            displaySizePoints: shadowCapture.contentSizePoints,
+            cropRectPoints: CGRect(origin: .zero, size: shadowCapture.contentSizePoints),
+            annotations: shiftedAnnotations
+        ) ?? shadowCapture.image
+    }
+
+    private func handleCopyImage(
+        _ cgImage: CGImage,
+        shadowContext: CaptureOverlayView.WindowShadowExportContext?
+    ) {
+        if let shadowContext {
+            finishSession()
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let resolved = await self.resolveExportImage(fallback: cgImage, shadowContext: shadowContext)
+                self.writeImageToPasteboardAndNotify(resolved)
+            }
+            return
+        }
+
+        finishSession()
+        writeImageToPasteboardAndNotify(cgImage)
+    }
+
+    private func writeImageToPasteboardAndNotify(_ cgImage: CGImage) {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
 
@@ -219,7 +288,6 @@ final class CaptureSessionController {
         pasteboard.writeObjects([item])
 
         playFeedbackSoundIfNeeded()
-        finishSession()
         EphemeralToastHUD.show("已复制截图（\(cgImage.width) × \(cgImage.height) px）")
     }
 
@@ -233,36 +301,43 @@ final class CaptureSessionController {
         EphemeralToastHUD.show("已复制色值 \(hex)")
     }
 
-    private func handleSaveImage(_ cgImage: CGImage, showSavePanel: Bool) {
+    private func handleSaveImage(
+        _ cgImage: CGImage,
+        shadowContext: CaptureOverlayView.WindowShadowExportContext?,
+        showSavePanel: Bool
+    ) {
         let format = settings.imageFormat
         let quality = settings.jpegQuality
         let defaultDir = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
         let prefix = (mode == .manualScroll || scrollResultWindow != nil) ? "scroll" : "screenshot"
         let defaultName = settings.makeFileName(type: prefix, fileExtension: format.fileExtension)
 
-        guard let encoded = AnnotationRenderer.encode(image: cgImage, format: format, jpegQuality: quality) else {
-            finishSession()
-            return
-        }
-
-        // Tear down overlays BEFORE presenting Save As dialog.
+        // Tear down overlays BEFORE presenting Save As dialog or capturing clean window shadow.
         finishSession()
 
-        if showSavePanel {
-            let panel = NSSavePanel()
-            panel.directoryURL = defaultDir
-            panel.nameFieldStringValue = defaultName
-            panel.allowedContentTypes = [format == .png ? .png : .jpeg]
-            panel.canCreateDirectories = true
-
-            NSApp.activate(ignoringOtherApps: true)
-            if panel.runModal() == .OK, let dest = panel.url {
-                writeImageData(encoded, to: dest)
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let finalImage = await self.resolveExportImage(fallback: cgImage, shadowContext: shadowContext)
+            guard let encoded = AnnotationRenderer.encode(image: finalImage, format: format, jpegQuality: quality) else {
+                return
             }
-        } else {
-            try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
-            let dest = uniqueFileURL(in: defaultDir, fileName: defaultName)
-            writeImageData(encoded, to: dest)
+
+            if showSavePanel {
+                let panel = NSSavePanel()
+                panel.directoryURL = defaultDir
+                panel.nameFieldStringValue = defaultName
+                panel.allowedContentTypes = [format == .png ? .png : .jpeg]
+                panel.canCreateDirectories = true
+
+                NSApp.activate(ignoringOtherApps: true)
+                if panel.runModal() == .OK, let dest = panel.url {
+                    self.writeImageData(encoded, to: dest)
+                }
+            } else {
+                try? FileManager.default.createDirectory(at: defaultDir, withIntermediateDirectories: true)
+                let dest = self.uniqueFileURL(in: defaultDir, fileName: defaultName)
+                self.writeImageData(encoded, to: dest)
+            }
         }
     }
 
@@ -341,12 +416,50 @@ final class CaptureSessionController {
     }
 }
 
-/// Ultra-lightweight self-destructing HUD toast (holds zero memory after fade-out).
+/// Ultra-lightweight self-destructing HUD toast & completion notifier (holds zero memory after fade-out).
 @MainActor
 final class EphemeralToastHUD {
+    static var noticeStyleProvider: (() -> CompletionNoticeStyle)?
     private static var activePanel: NSPanel?
 
-    static func show(_ message: String) {
+    static func show(_ message: String, forceHUD: Bool = false) {
+        let style: CompletionNoticeStyle = forceHUD ? .toastHUD : (noticeStyleProvider?() ?? .toastHUD)
+        switch style {
+        case .silent:
+            return
+        case .systemNotification:
+            postSystemNotification(message)
+        case .toastHUD:
+            presentHUDPanel(message)
+        }
+    }
+
+    private static func postSystemNotification(_ message: String) {
+        // UNUserNotificationCenter requires a valid app bundle identifier; fall back to Toast HUD in swift run dev mode.
+        guard Bundle.main.bundleURL.pathExtension == "app" else {
+            presentHUDPanel(message)
+            return
+        }
+        Task { @MainActor in
+            let center = UNUserNotificationCenter.current()
+            let granted = (try? await center.requestAuthorization(options: [.alert])) ?? false
+            guard granted else {
+                presentHUDPanel(message)
+                return
+            }
+            let content = UNMutableNotificationContent()
+            content.title = "SnipZL"
+            content.body = message
+            let request = UNNotificationRequest(
+                identifier: "com.snipzl.notice.\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            try? await center.add(request)
+        }
+    }
+
+    private static func presentHUDPanel(_ message: String) {
         activePanel?.close()
         activePanel = nil
 

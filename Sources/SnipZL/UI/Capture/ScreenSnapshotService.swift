@@ -35,8 +35,68 @@ final class DisplayCaptureSnapshot {
     }
 }
 
+/// Captured standalone window image including optional native macOS rounded corners & drop shadow.
+struct WindowShadowCaptureResult {
+    let image: CGImage
+    /// The window's own rect in point coordinates inside the captured image (offset by shadow margins).
+    let windowRectInImagePoints: CGRect
+    /// Total image size in logical points.
+    let contentSizePoints: CGSize
+}
+
 /// Captures all connected displays via macOS 15+ `SCScreenshotManager` and discovers Z-ordered windows.
 enum ScreenSnapshotService {
+    /// Captures an individual window via `SCContentFilter(desktopIndependentWindow:)` with native drop shadow.
+    @MainActor
+    static func captureSingleWindowWithShadow(
+        windowID: CGWindowID,
+        scaleFactor: CGFloat
+    ) async -> WindowShadowCaptureResult? {
+        do {
+            let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scWindow = shareable.windows.first(where: { $0.windowID == windowID }) else {
+                return nil
+            }
+
+            let filter = SCContentFilter(desktopIndependentWindow: scWindow)
+            let contentRect = filter.contentRect
+            let pointScale = max(scaleFactor, CGFloat(filter.pointPixelScale))
+
+            let config = SCStreamConfiguration()
+            let widthPoints = contentRect.width > 0 ? contentRect.width : scWindow.frame.width
+            let heightPoints = contentRect.height > 0 ? contentRect.height : scWindow.frame.height
+            config.width = max(1, Int((widthPoints * pointScale).rounded()))
+            config.height = max(1, Int((heightPoints * pointScale).rounded()))
+            config.showsCursor = false
+            config.scalesToFit = false
+            config.capturesAudio = false
+            config.ignoreShadowsSingleWindow = false
+
+            let image = try await SCScreenshotManager.captureImage(
+                contentFilter: filter,
+                configuration: config
+            )
+
+            // Center window frame cleanly inside shadow-padded content rect
+            let padX = max(0, (widthPoints - scWindow.frame.width) / 2.0)
+            let padY = max(0, (heightPoints - scWindow.frame.height) / 2.0)
+            let winRectInContent = CGRect(
+                x: padX,
+                y: padY,
+                width: scWindow.frame.width,
+                height: scWindow.frame.height
+            )
+
+            return WindowShadowCaptureResult(
+                image: image,
+                windowRectInImagePoints: winRectInContent,
+                contentSizePoints: CGSize(width: widthPoints, height: heightPoints)
+            )
+        } catch {
+            return nil
+        }
+    }
+
     @MainActor
     static func captureAllDisplays() async throws -> [DisplayCaptureSnapshot] {
         let shareable = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)

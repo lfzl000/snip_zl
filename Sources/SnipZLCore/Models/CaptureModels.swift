@@ -73,6 +73,89 @@ public enum DimensionUnit: String, Codable, Sendable, CaseIterable, Identifiable
     }
 }
 
+/// Color readout format inside the screenshot magnifier loupe.
+public enum LoupeColorFormat: String, Codable, Sendable, CaseIterable, Identifiable {
+    case hex
+    case rgb
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .hex: return "HEX (#RRGGBB)"
+        case .rgb: return "RGB (R, G, B)"
+        }
+    }
+}
+
+/// Menu bar idle icon style selectable in General settings.
+public enum MenuBarIconStyle: String, Codable, Sendable, CaseIterable, Identifiable {
+    case viewfinder
+    case scissors
+    case compactDot
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .viewfinder: return "取景框（默认）"
+        case .scissors: return "裁剪剪刀"
+        case .compactDot: return "极简圆点"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .viewfinder: return "camera.viewfinder"
+        case .scissors: return "scissors"
+        case .compactDot: return "smallcircle.filled.circle"
+        }
+    }
+}
+
+/// Post-capture/export completion feedback presentation style.
+public enum CompletionNoticeStyle: String, Codable, Sendable, CaseIterable, Identifiable {
+    case toastHUD
+    case systemNotification
+    case silent
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .toastHUD: return "轻量浮窗（Toast HUD）"
+        case .systemNotification: return "macOS 系统通知"
+        case .silent: return "静默无提示"
+        }
+    }
+}
+
+/// Per-tool persisted annotation style memory.
+public struct ToolStylePreset: Codable, Sendable, Equatable {
+    public var color: RGBA
+    public var lineWidth: CGFloat
+    public var fontSize: CGFloat
+    public var filled: Bool
+    public var cornerRadius: CGFloat
+    public var backdrop: TextBackdropStyle
+
+    public init(
+        color: RGBA = .red,
+        lineWidth: CGFloat = 4.0,
+        fontSize: CGFloat = 24.0,
+        filled: Bool = false,
+        cornerRadius: CGFloat = 0.0,
+        backdrop: TextBackdropStyle = .shadow
+    ) {
+        self.color = color
+        self.lineWidth = lineWidth
+        self.fontSize = fontSize
+        self.filled = filled
+        self.cornerRadius = cornerRadius
+        self.backdrop = backdrop
+    }
+}
+
 /// Core P0 annotation tool kinds.
 public enum AnnotationToolKind: String, Codable, Sendable, CaseIterable, Identifiable {
     case select

@@ -101,7 +101,8 @@ struct SnipZLTranslateHelperMain {
                         translatedText: result.targetText,
                         detectedSourceLanguage: detectedID,
                         resolvedTargetLanguage: resolvedTargetID,
-                        needsLanguagePackDownload: false
+                        needsLanguagePackDownload: false,
+                        languagePackInstalled: true
                     )
                 } catch {
                     return TranslateResponse(
@@ -109,17 +110,20 @@ struct SnipZLTranslateHelperMain {
                         translatedText: "",
                         detectedSourceLanguage: detectedID,
                         resolvedTargetLanguage: resolvedTargetID,
+                        needsLanguagePackDownload: false,
+                        languagePackInstalled: true,
                         error: "系统离线翻译执行失败：\(error.localizedDescription)"
                     )
                 }
             } else {
+                // On macOS 15.x the offline language pack IS installed; signal host to run seamless SwiftUI session without download prompt.
                 return TranslateResponse(
                     ok: false,
                     translatedText: "",
                     detectedSourceLanguage: detectedID,
                     resolvedTargetLanguage: resolvedTargetID,
-                    needsLanguagePackDownload: true,
-                    error: "请点击按钮在系统离线翻译会话中执行"
+                    needsLanguagePackDownload: false,
+                    languagePackInstalled: true
                 )
             }
 
@@ -130,6 +134,7 @@ struct SnipZLTranslateHelperMain {
                 detectedSourceLanguage: detectedID,
                 resolvedTargetLanguage: resolvedTargetID,
                 needsLanguagePackDownload: true,
+                languagePackInstalled: false,
                 error: "尚未下载 \(detectedID) → \(resolvedTargetID) 的 macOS 离线语言包"
             )
 

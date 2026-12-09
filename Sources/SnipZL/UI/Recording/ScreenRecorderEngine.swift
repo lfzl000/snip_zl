@@ -37,10 +37,15 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private let audioMixer = AudioSampleMixer(sampleRate: 48_000)
 
     private var stream: SCStream?
+    private var currentStreamConfig: SCStreamConfiguration?
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
     private var pixelBufferAdaptor: AVAssetWriterInputPixelBufferAdaptor?
     private var audioInput: AVAssetWriterInput?
+    private var diskMonitorTimer: DispatchSourceTimer?
+    private var audioDisconnectObserver: NSObjectProtocol?
+    private var activeMicDeviceID: String?
+    private var activeMicCaptureEnabled: Bool
 
     private var hasStartedSession = false
     private var sessionStartPTS: CMTime = .invalid
@@ -52,8 +57,11 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     private var totalPausedDuration: CMTime = .zero
     private var isFinishing = false
     private var didReportWriterFailure = false
+    private var didTriggerLowDiskStop = false
 
     var onUnexpectedError: (@Sendable (Error) -> Void)?
+    var onLowDiskSpaceAutoStop: (@Sendable (Int) -> Void)?
+    var onAudioDeviceNotice: (@Sendable (String) -> Void)?
 
     init(
         config: RecordingConfig,
@@ -63,6 +71,8 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     ) {
         self.config = config
         self.outputURL = outputURL
+        self.activeMicDeviceID = config.audio.microphoneDeviceID
+        self.activeMicCaptureEnabled = config.audio.captureMicrophone
         // VideoToolbox requires even pixel dimensions
         self.pixelSize = CGSize(
             width: CGFloat(max(2, Int(pixelSize.width.rounded()) & ~1)),
@@ -88,6 +98,7 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         let ownApps = shareable.applications.filter { $0.processID == ownPID }
 
         let filter: SCContentFilter
+        var resolvedSourceRect = sourceRectLocalFlipped
         switch config.target {
         case .display(let displayID), .region(let displayID, _):
             guard let scDisplay = shareable.displays.first(where: { $0.displayID == displayID }) else {
@@ -99,7 +110,31 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
             guard let scWindow = shareable.windows.first(where: { $0.windowID == windowID }) else {
                 throw ScreenRecorderError.targetNotFound
             }
-            filter = SCContentFilter(desktopIndependentWindow: scWindow)
+            if config.audio.captureSystemAudio,
+               config.audio.captureWindowAppAudioOnly,
+               let ownerApp = scWindow.owningApplication,
+               let hostDisplay = shareable.displays.first(where: {
+                   CGDisplayBounds($0.displayID).intersects(scWindow.frame)
+               }) ?? shareable.displays.first {
+                // Capture ONLY the target application's audio & target window region (PRD §4.9.1)
+                let otherAppWindows = shareable.windows.filter {
+                    $0.owningApplication?.processID == ownerApp.processID && $0.windowID != scWindow.windowID
+                }
+                filter = SCContentFilter(
+                    display: hostDisplay,
+                    including: [ownerApp],
+                    exceptingWindows: otherAppWindows
+                )
+                let dispBounds = CGDisplayBounds(hostDisplay.displayID)
+                let localWinRect = scWindow.frame
+                    .offsetBy(dx: -dispBounds.origin.x, dy: -dispBounds.origin.y)
+                    .intersection(CGRect(origin: .zero, size: dispBounds.size))
+                if !localWinRect.isNull, localWinRect.width >= 20, localWinRect.height >= 20 {
+                    resolvedSourceRect = localWinRect
+                }
+            } else {
+                filter = SCContentFilter(desktopIndependentWindow: scWindow)
+            }
         }
 
         try setupAssetWriter()
@@ -113,15 +148,15 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         streamConfig.pixelFormat = kCVPixelFormatType_32BGRA
         streamConfig.scalesToFit = true
 
-        if let src = sourceRectLocalFlipped {
+        if let src = resolvedSourceRect {
             streamConfig.sourceRect = src
         }
 
         // Four-state native audio configuration (macOS 15+ ScreenCaptureKit, zero virtual audio drivers)
         streamConfig.capturesAudio = config.audio.captureSystemAudio
         streamConfig.excludesCurrentProcessAudio = true
-        streamConfig.captureMicrophone = config.audio.captureMicrophone
-        if config.audio.captureMicrophone, let micID = config.audio.microphoneDeviceID, !micID.isEmpty {
+        streamConfig.captureMicrophone = activeMicCaptureEnabled
+        if activeMicCaptureEnabled, let micID = activeMicDeviceID, !micID.isEmpty {
             streamConfig.microphoneCaptureDeviceID = micID
         }
         streamConfig.sampleRate = 48_000
@@ -132,12 +167,15 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         if config.audio.captureSystemAudio {
             try scStream.addStreamOutput(self, type: .audio, sampleHandlerQueue: mediaQueue)
         }
-        if config.audio.captureMicrophone {
+        if activeMicCaptureEnabled {
             try scStream.addStreamOutput(self, type: .microphone, sampleHandlerQueue: mediaQueue)
         }
 
+        currentStreamConfig = streamConfig
         stream = scStream
         try await scStream.startCapture()
+        startDiskSpaceWatchdog()
+        installAudioHotplugMonitor()
     }
 
     func setPaused(_ paused: Bool) {
@@ -150,10 +188,12 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         }
     }
 
-    /// Safely stops capture and finalizes the MP4 file, guaranteed to ALWAYS resume and never deadlock.
+    /// Safely stops capture and finalizes the MP4/MOV file, guaranteed to ALWAYS resume and never deadlock.
     func stop() async -> URL? {
+        stopRuntimeMonitors()
         let activeStream = stream
         stream = nil
+        currentStreamConfig = nil
 
         if let activeStream {
             try? await activeStream.stopCapture()
@@ -237,8 +277,10 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     }
 
     func cancelAndDiscard() async {
+        stopRuntimeMonitors()
         let activeStream = stream
         stream = nil
+        currentStreamConfig = nil
         if let activeStream {
             try? await activeStream.stopCapture()
         }
@@ -262,8 +304,9 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
     // MARK: - AVAssetWriter Setup
 
     private func setupAssetWriter() throws {
-        let writer = try AVAssetWriter(outputURL: outputURL, fileType: .mp4)
-        // Fragmented MP4 every 10s guarantees crash safety even if interrupted unexpectedly
+        let fileType: AVFileType = (config.container == .mov) ? .mov : .mp4
+        let writer = try AVAssetWriter(outputURL: outputURL, fileType: fileType)
+        // Fragmented MP4/MOV every 10s guarantees crash safety even if interrupted unexpectedly
         writer.movieFragmentInterval = CMTime(seconds: 10, preferredTimescale: 600)
 
         let codecType: AVVideoCodecType = (config.codec == .hevc) ? .hevc : .h264
@@ -329,15 +372,109 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
         assetWriter = nil
     }
 
+    private func availableDiskSpaceMB() -> Int? {
+        let dir = outputURL.deletingLastPathComponent()
+        if let values = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let bytes = values.volumeAvailableCapacityForImportantUsage {
+            return Int(bytes / (1024 * 1024))
+        }
+        return nil
+    }
+
     private func checkDiskSpace(minimumMB: Int) throws {
         let dir = outputURL.deletingLastPathComponent()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        if let values = try? dir.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-           let bytes = values.volumeAvailableCapacityForImportantUsage {
-            let mb = Int(bytes / (1024 * 1024))
-            if mb < minimumMB {
-                throw ScreenRecorderError.insufficientDiskSpace(availableMB: mb)
+        if let mb = availableDiskSpaceMB(), mb < minimumMB {
+            throw ScreenRecorderError.insufficientDiskSpace(availableMB: mb)
+        }
+    }
+
+    /// Low-frequency in-flight disk monitor (every 5s during active recording only; zero idle timers).
+    /// Automatically finishes and preserves the recording cleanly if free space drops below 300 MB (PRD §6).
+    private func startDiskSpaceWatchdog() {
+        stopDiskSpaceWatchdog()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.global(qos: .utility))
+        timer.schedule(deadline: .now() + 5, repeating: 5)
+        timer.setEventHandler { [weak self] in
+            guard let self, !self.isFinishing, !self.didTriggerLowDiskStop else { return }
+            if let mb = self.availableDiskSpaceMB(), mb < 300 {
+                self.didTriggerLowDiskStop = true
+                self.onLowDiskSpaceAutoStop?(mb)
             }
+        }
+        diskMonitorTimer = timer
+        timer.resume()
+    }
+
+    private func stopDiskSpaceWatchdog() {
+        diskMonitorTimer?.cancel()
+        diskMonitorTimer = nil
+    }
+
+    /// Monitors external/Bluetooth microphone disconnection during recording so video continues uninterrupted (PRD §6).
+    private func installAudioHotplugMonitor() {
+        guard activeMicCaptureEnabled else { return }
+        stopAudioHotplugMonitor()
+        audioDisconnectObserver = NotificationCenter.default.addObserver(
+            forName: AVCaptureDevice.wasDisconnectedNotification,
+            object: nil,
+            queue: nil
+        ) { [weak self] notification in
+            guard let self, !self.isFinishing,
+                  let device = notification.object as? AVCaptureDevice,
+                  device.hasMediaType(.audio) else {
+                return
+            }
+            self.handleMicrophoneDisconnected(deviceID: device.uniqueID, name: device.localizedName)
+        }
+    }
+
+    private func stopAudioHotplugMonitor() {
+        if let observer = audioDisconnectObserver {
+            NotificationCenter.default.removeObserver(observer)
+            audioDisconnectObserver = nil
+        }
+    }
+
+    private func stopRuntimeMonitors() {
+        stopDiskSpaceWatchdog()
+        stopAudioHotplugMonitor()
+    }
+
+    private func handleMicrophoneDisconnected(deviceID: String, name: String) {
+        mediaQueue.async { [weak self] in
+            guard let self, !self.isFinishing, self.activeMicCaptureEnabled else { return }
+            if let activeID = self.activeMicDeviceID, !activeID.isEmpty, activeID != deviceID {
+                return
+            }
+            guard let activeStream = self.stream, let streamConfig = self.currentStreamConfig else {
+                return
+            }
+
+            let remainingMics = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.microphone],
+                mediaType: .audio,
+                position: .unspecified
+            ).devices.filter { $0.uniqueID != deviceID }
+
+            let notice: String
+            if let fallback = remainingMics.first {
+                self.activeMicDeviceID = fallback.uniqueID
+                streamConfig.captureMicrophone = true
+                streamConfig.microphoneCaptureDeviceID = fallback.uniqueID
+                notice = "麦克风「\(name)」已断开，已自动切换至「\(fallback.localizedName)」继续录屏"
+            } else {
+                self.activeMicCaptureEnabled = false
+                self.activeMicDeviceID = nil
+                streamConfig.captureMicrophone = false
+                streamConfig.microphoneCaptureDeviceID = nil
+                notice = "麦克风「\(name)」已断开，已自动静音麦克风继续录屏"
+            }
+
+            Task {
+                try? await activeStream.updateConfiguration(streamConfig)
+            }
+            self.onAudioDeviceNotice?(notice)
         }
     }
 
@@ -435,7 +572,7 @@ final class ScreenRecorderEngine: NSObject, SCStreamOutput, SCStreamDelegate, @u
             return
         }
 
-        let bothEnabled = config.audio.captureSystemAudio && config.audio.captureMicrophone
+        let bothEnabled = config.audio.captureSystemAudio && activeMicCaptureEnabled
 
         if let mixed = audioMixer.ingest(
             sampleBuffer: sampleBuffer,

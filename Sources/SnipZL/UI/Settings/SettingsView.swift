@@ -1,6 +1,8 @@
 import AppKit
+import AVFoundation
 import SnipZLCore
 import SwiftUI
+import Translation
 
 struct SettingsView: View {
     @ObservedObject var navState: SettingsNavigationState
@@ -35,7 +37,7 @@ struct SettingsView: View {
                 .tag(SettingsTab.permissions)
         }
         .padding(16)
-        .frame(width: 680, height: 500)
+        .frame(width: 700, height: 540)
     }
 }
 
@@ -66,14 +68,28 @@ private struct GeneralSettingsTab: View {
                         .foregroundStyle(.orange)
                 }
 
+                Picker("菜单栏图标样式", selection: $settings.menuBarIconStyle) {
+                    ForEach(MenuBarIconStyle.allCases) { style in
+                        Label(style.displayName, systemImage: style.symbolName)
+                            .tag(style)
+                    }
+                }
+
                 LabeledContent("运行模式") {
                     Text("菜单栏常驻（不占 Dock，待机自动回收窗口资源）")
                         .foregroundStyle(.secondary)
                 }
             }
 
-            Section("交互反馈") {
+            Section("交互反馈与通知") {
                 Toggle("截屏 / 复制完成时播放轻提示音", isOn: $settings.playSoundFeedback)
+
+                Picker("完成通知样式", selection: $settings.completionNoticeStyle) {
+                    ForEach(CompletionNoticeStyle.allCases) { style in
+                        Text(style.displayName).tag(style)
+                    }
+                }
+
                 Toggle("截图过程中右键单击取消退出", isOn: $settings.rightClickCancelsCapture)
             }
         }
@@ -88,6 +104,7 @@ private struct ShortcutsSettingsTab: View {
     @ObservedObject var extensionManager: ExtensionManager
 
     @State private var pendingDuplicate: (action: HotkeyAction, combo: KeyCombo, issue: HotkeyConflictIssue)?
+    @State private var pendingCommonConfirm: (action: HotkeyAction, combo: KeyCombo, issue: HotkeyConflictIssue)?
     @State private var feedbackMessage: String?
 
     var body: some View {
@@ -153,9 +170,18 @@ private struct ShortcutsSettingsTab: View {
 
                     if !status.issues.isEmpty {
                         ForEach(status.issues) { issue in
-                            Label(issue.detail, systemImage: issue.level == .blocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
-                                .font(.caption)
-                                .foregroundStyle(issue.level == .blocking ? .red : .orange)
+                            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                                Label(issue.detail, systemImage: issue.level == .blocking ? "xmark.octagon.fill" : "exclamationmark.triangle.fill")
+                                    .font(.caption)
+                                    .foregroundStyle(issue.level == .blocking ? .red : .orange)
+                                Spacer()
+                                if issue.source == .systemSymbolicHotKey {
+                                    Button("系统设置…") {
+                                        openSystemKeyboardShortcuts()
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
                         }
                     }
                 }
@@ -186,6 +212,29 @@ private struct ShortcutsSettingsTab: View {
         } message: { pending in
             Text(pending.issue.detail)
         }
+        .alert(
+            "确认绑定高频通用快捷键？",
+            isPresented: Binding(
+                get: { pendingCommonConfirm != nil },
+                set: { if !$0 { pendingCommonConfirm = nil } }
+            ),
+            presenting: pendingCommonConfirm
+        ) { pending in
+            Button("仍然强制绑定", role: .destructive) {
+                let outcome = hotkeyManager.updateBinding(
+                    pending.combo,
+                    for: pending.action,
+                    replaceInAppDuplicate: false
+                )
+                presentOutcome(outcome, combo: pending.combo, action: pending.action)
+                pendingCommonConfirm = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingCommonConfirm = nil
+            }
+        } message: { pending in
+            Text(pending.issue.detail)
+        }
     }
 
     @ViewBuilder
@@ -199,6 +248,10 @@ private struct ShortcutsSettingsTab: View {
             }
         }()
 
+        let tooltip = status.issues.isEmpty
+            ? status.summaryText
+            : status.issues.map(\.detail).joined(separator: "\n")
+
         HStack(spacing: 4) {
             Circle()
                 .fill(color)
@@ -208,9 +261,27 @@ private struct ShortcutsSettingsTab: View {
                 .foregroundStyle(color)
         }
         .frame(minWidth: 96, alignment: .trailing)
+        .help(tooltip)
+    }
+
+    private func openSystemKeyboardShortcuts() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     private func handleRecord(_ combo: KeyCombo?, for action: HotkeyAction) {
+        if let combo {
+            let previewIssues = hotkeyManager.previewConflicts(for: combo, action: action)
+            // L3 High-frequency common shortcut requires explicit user confirmation (PRD §4.2.3)
+            let hasBlocking = previewIssues.contains(where: { $0.level == .blocking })
+            if !hasBlocking,
+               let commonWarn = previewIssues.first(where: { $0.source == .commonApplicationShortcut }) {
+                pendingCommonConfirm = (action, combo, commonWarn)
+                return
+            }
+        }
+
         let outcome = hotkeyManager.updateBinding(combo, for: action, replaceInAppDuplicate: false)
         switch outcome {
         case .applied(let warnings):
@@ -232,8 +303,10 @@ private struct ShortcutsSettingsTab: View {
 
     private func presentOutcome(_ outcome: HotkeyUpdateOutcome, combo: KeyCombo, action: HotkeyAction) {
         switch outcome {
-        case .applied:
-            feedbackMessage = "已覆盖原绑定，将「\(action.displayName)」设为 \(combo.displayString)。"
+        case .applied(let warnings):
+            feedbackMessage = warnings.isEmpty
+                ? "已将「\(action.displayName)」设为 \(combo.displayString)。"
+                : "已将「\(action.displayName)」设为 \(combo.displayString)（存在 \(warnings.count) 项潜在冲突提醒）。"
         case .blocked(let issues):
             feedbackMessage = issues.first?.detail ?? "热键注册失败"
         }
@@ -281,8 +354,13 @@ private struct CaptureSettingsTab: View {
             }
 
             Section("截屏与手动滚动") {
-                Toggle("窗口截图默认包含系统阴影", isOn: $settings.includeWindowShadow)
+                Toggle("窗口截图默认包含系统圆角阴影（截屏时按住 ⌥ 可临时切换）", isOn: $settings.includeWindowShadow)
                 Toggle("框选时显示像素放大镜", isOn: $settings.showLoupe)
+                Picker("放大镜色值格式", selection: $settings.loupeColorFormat) {
+                    ForEach(LoupeColorFormat.allCases) { fmt in
+                        Text(fmt.displayName).tag(fmt)
+                    }
+                }
                 Picker("选区尺寸单位", selection: $settings.dimensionUnit) {
                     ForEach(DimensionUnit.allCases) { unit in
                         Text(unit.displayName).tag(unit)
@@ -309,6 +387,7 @@ private struct CaptureSettingsTab: View {
 
 private struct RecordingSettingsTab: View {
     @ObservedObject var settings: AppSettings
+    @State private var microphones: [AVCaptureDevice] = []
 
     var body: some View {
         Form {
@@ -325,6 +404,12 @@ private struct RecordingSettingsTab: View {
                     }
                 }
 
+                Picker("默认输出封装格式", selection: $settings.recordingContainer) {
+                    ForEach(RecordingContainer.allCases) { container in
+                        Text(container.displayName).tag(container)
+                    }
+                }
+
                 Picker("录前倒计时", selection: $settings.recordingCountdown) {
                     Text("无倒计时").tag(0)
                     Text("3 秒").tag(3)
@@ -336,7 +421,19 @@ private struct RecordingSettingsTab: View {
 
             Section("音频默认配置（零虚拟声卡驱动）") {
                 Toggle("录制系统 / 媒体声音（ScreenCaptureKit 原生）", isOn: $settings.recordingAudio.captureSystemAudio)
+                Toggle("窗口录制时仅采集该应用声音", isOn: $settings.recordingAudio.captureWindowAppAudioOnly)
+                    .disabled(!settings.recordingAudio.captureSystemAudio)
                 Toggle("录制麦克风声音（macOS 15 原生同步）", isOn: $settings.recordingAudio.captureMicrophone)
+
+                Picker("默认麦克风设备", selection: Binding(
+                    get: { settings.recordingAudio.microphoneDeviceID ?? "" },
+                    set: { settings.recordingAudio.microphoneDeviceID = $0.isEmpty ? nil : $0 }
+                )) {
+                    Text("跟随系统默认麦克风").tag("")
+                    ForEach(microphones, id: \.uniqueID) { dev in
+                        Text(dev.localizedName).tag(dev.uniqueID)
+                    }
+                }
 
                 LabeledContent("当前默认模式") {
                     Text(settings.recordingAudio.modeSummary)
@@ -344,65 +441,262 @@ private struct RecordingSettingsTab: View {
                 }
             }
 
-            Section("录屏完成后") {
+            Section("录屏完成后与选区记忆") {
                 Picker("默认动作", selection: $settings.postRecordingAction) {
                     ForEach(PostRecordingAction.allCases) { action in
                         Text(action.displayName).tag(action)
                     }
                 }
+
+                if let saved = settings.lastRecordingRegion {
+                    LabeledContent("已记住上次区域") {
+                        HStack(spacing: 8) {
+                            Text("\(Int(saved.width)) × \(Int(saved.height)) pt")
+                                .font(.caption.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            Button("清除") {
+                                settings.lastRecordingRegion = nil
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                }
             }
         }
         .formStyle(.grouped)
+        .onAppear {
+            microphones = AVCaptureDevice.DiscoverySession(
+                deviceTypes: [.microphone],
+                mediaType: .audio,
+                position: .unspecified
+            ).devices
+        }
     }
 }
 
-// MARK: - On-Demand Downloadable Extensions
+// MARK: - On-Demand Downloadable Extensions + Offline Language Packs
+
+private struct LanguagePackRowItem: Identifiable {
+    let id: String
+    let sourceID: String
+    let targetID: String
+    let label: String
+    var statusText: String
+    var isInstalled: Bool
+    var isDownloadable: Bool
+}
 
 private struct ExtensionsSettingsTab: View {
     @ObservedObject var settings: AppSettings
     @ObservedObject var extensionManager: ExtensionManager
-    @State private var busyID: ExtensionID?
+    @State private var isCheckingUpdates = false
     @State private var noticeText: String?
+    @State private var languagePacks: [LanguagePackRowItem] = []
+    @State private var downloadPackConfig: TranslationSession.Configuration?
+
+    private static let monitoredPairs: [(String, String, String)] = [
+        ("en-US", "zh-Hans", "英语 ↔ 简体中文"),
+        ("ja-JP", "zh-Hans", "日语 ↔ 简体中文"),
+        ("ko-KR", "zh-Hans", "韩语 ↔ 简体中文"),
+        ("fr-FR", "zh-Hans", "法语 ↔ 简体中文"),
+        ("de-DE", "zh-Hans", "德语 ↔ 简体中文")
+    ]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("二次按需下载扩展与资源")
-                    .font(.headline)
-                Text("非核心功能独立存放于 \(extensionManager.baseDirectory.path)，采用独立短命子进程运行，闲置 15 秒自动退出释放全部内存。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .textSelection(.enabled)
-            }
-
-            if let noticeText {
-                Text(noticeText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-
-            List(ExtensionID.allCases) { extID in
-                let state = extensionManager.state(for: extID)
-                HStack(alignment: .top, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text(extID.displayName)
-                                .font(.body.weight(.semibold))
-                            Text(state.statusLabel)
-                                .font(.caption)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(
-                                    (state.isInstalled ? Color.green : Color.secondary).opacity(0.15),
-                                    in: Capsule()
-                                )
-                        }
-                        Text(extID.summary)
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("二次按需下载扩展与资源")
+                            .font(.headline)
+                        Text("独立存放于 \(extensionManager.baseDirectory.path)（已占 \(ByteCountFormatter.string(fromByteCount: extensionManager.totalInstalledSizeBytes(), countStyle: .file))），闲置 15 秒自动退出。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                            .textSelection(.enabled)
                     }
-
                     Spacer()
+                    Button(isCheckingUpdates ? "检查中…" : "检查更新") {
+                        checkExtensionUpdates()
+                    }
+                    .disabled(isCheckingUpdates)
+                }
+
+                if let noticeText {
+                    Text(noticeText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 6))
+                }
+
+                // Extension modules list
+                VStack(spacing: 8) {
+                    ForEach(ExtensionID.allCases) { extID in
+                        extensionRow(for: extID)
+                    }
+                }
+
+                // macOS 15+ System Offline Translation Language Packs (PRD §4.5.3 & §4.11.1)
+                GroupBox("macOS 系统离线翻译语言包状态") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack {
+                            Text("离线翻译语言包由 macOS 系统托管，按需下载后完全断网可用。")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Button("刷新状态") {
+                                Task { await refreshLanguagePacks() }
+                            }
+                            .controlSize(.mini)
+                        }
+
+                        ForEach(languagePacks) { item in
+                            HStack {
+                                Text(item.label)
+                                    .font(.caption.weight(.medium))
+                                Spacer()
+                                Text(item.statusText)
+                                    .font(.caption)
+                                    .foregroundStyle(item.isInstalled ? .green : .secondary)
+                                if item.isDownloadable && !item.isInstalled {
+                                    Button("按需下载") {
+                                        downloadPackConfig = TranslationSession.Configuration(
+                                            source: Locale.Language(identifier: item.sourceID),
+                                            target: Locale.Language(identifier: item.targetID)
+                                        )
+                                    }
+                                    .controlSize(.mini)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                    .padding(6)
+                }
+
+                // Extension preferences
+                Form {
+                    Section("OCR 与翻译偏好设置") {
+                        TextField("扩展清单地址 (Manifest URL)", text: $settings.extensionManifestURL)
+
+                        Toggle("OCR 复制文本后自动关闭悬浮窗", isOn: $settings.ocrAutoCloseAfterCopy)
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("OCR 优先识别语言")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 10) {
+                                ForEach(SupportedLanguageOption.ocrPresets) { lang in
+                                    Toggle(lang.displayName, isOn: Binding(
+                                        get: { settings.ocrRecognitionLanguages.contains(lang.id) },
+                                        set: { isOn in
+                                            var list = settings.ocrRecognitionLanguages
+                                            if isOn {
+                                                if !list.contains(lang.id) { list.append(lang.id) }
+                                            } else if list.count > 1 {
+                                                list.removeAll { $0 == lang.id }
+                                            }
+                                            settings.ocrRecognitionLanguages = list
+                                        }
+                                    ))
+                                    .toggleStyle(.checkbox)
+                                    .controlSize(.small)
+                                }
+                            }
+                        }
+
+                        Picker("默认翻译目标语言", selection: $settings.translateTargetLanguage) {
+                            ForEach(SupportedLanguageOption.translationLanguages) { lang in
+                                Text(lang.displayName).tag(lang.id)
+                            }
+                        }
+                    }
+                }
+                .formStyle(.grouped)
+                .frame(height: 210)
+            }
+        }
+        .onAppear {
+            Task { await refreshLanguagePacks() }
+        }
+        .translationTask(downloadPackConfig) { session in
+            nonisolated(unsafe) let safeSession = session
+            do {
+                try await safeSession.prepareTranslation()
+                noticeText = "系统离线翻译语言包下载完成。"
+            } catch {
+                noticeText = "语言包下载未完成：\(error.localizedDescription)"
+            }
+            downloadPackConfig = nil
+            await refreshLanguagePacks()
+        }
+    }
+
+    @ViewBuilder
+    private func extensionRow(for extID: ExtensionID) -> some View {
+        let state = extensionManager.state(for: extID)
+        let updateEntry = extensionManager.availableUpdate(for: extID)
+        let isEnabled = settings.isExtensionEnabled(extID)
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .top, spacing: 12) {
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 6) {
+                        Text(extID.displayName)
+                            .font(.body.weight(.semibold))
+                        Text(state.statusLabel)
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(
+                                (state.isInstalled ? Color.green : Color.secondary).opacity(0.15),
+                                in: Capsule()
+                            )
+                        if let meta = state.installedMetadata {
+                            Text(ByteCountFormatter.string(fromByteCount: meta.sizeBytes, countStyle: .file))
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                        }
+                        if let updateEntry {
+                            Text("新版本 v\(updateEntry.version)")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.18), in: Capsule())
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text(extID.summary)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                HStack(spacing: 8) {
+                    Toggle("启用入口", isOn: Binding(
+                        get: { isEnabled },
+                        set: { settings.setExtensionEnabled(extID, enabled: $0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+                    .help(isEnabled ? "已启用菜单栏与工具栏入口（点击暂停入口）" : "入口已禁用（点击恢复）")
+
+                    if extensionManager.isDownloading(extID) {
+                        Button("取消") {
+                            extensionManager.cancelDownload(for: extID)
+                        }
+                        .controlSize(.small)
+                    } else if let _ = updateEntry {
+                        Button("更新") {
+                            downloadExtension(extID, forceRefresh: false)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    }
 
                     if state.isInstalled {
                         Button("卸载", role: .destructive) {
@@ -413,57 +707,113 @@ private struct ExtensionsSettingsTab: View {
                                 noticeText = "卸载失败：\(error.localizedDescription)"
                             }
                         }
-                    } else {
-                        Button(busyID == extID ? "下载中…" : "下载安装") {
-                            downloadExtension(extID)
+                        .controlSize(.small)
+                        .disabled(extensionManager.isDownloading(extID))
+                    } else if !extensionManager.isDownloading(extID) {
+                        Button("下载安装") {
+                            downloadExtension(extID, forceRefresh: false)
                         }
-                        .disabled(busyID != nil)
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
                     }
                 }
-                .padding(.vertical, 4)
             }
-            .listStyle(.inset)
 
-            Form {
-                Section("扩展偏好与下载源") {
-                    TextField("清单地址 (Manifest URL)", text: $settings.extensionManifestURL)
-                    Toggle("OCR 复制文本后自动关闭悬浮窗", isOn: $settings.ocrAutoCloseAfterCopy)
-                    TextField("默认翻译目标语言代码", text: $settings.translateTargetLanguage)
+            if case .downloading(let progress) = state {
+                HStack(spacing: 8) {
+                    ProgressView(value: progress.fraction)
+                    Text(progress.formattedSpeed)
+                        .font(.caption2.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .frame(width: 64, alignment: .trailing)
                 }
             }
-            .formStyle(.grouped)
-            .frame(height: 155)
+        }
+        .padding(10)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func checkExtensionUpdates() {
+        isCheckingUpdates = true
+        noticeText = nil
+        Task {
+            defer { isCheckingUpdates = false }
+            do {
+                let updates: [ExtensionManifestEntry]
+                do {
+                    updates = try await extensionManager.checkForUpdates(manifestURLString: settings.extensionManifestURL)
+                } catch {
+                    if let local = ExtensionWorkflowCoordinator.localDevManifestURLString() {
+                        updates = try await extensionManager.checkForUpdates(manifestURLString: local)
+                    } else {
+                        throw error
+                    }
+                }
+                if updates.isEmpty {
+                    noticeText = "已检查扩展清单，当前已安装扩展均为最新版本。"
+                } else {
+                    let names = updates.map { "\($0.id.displayName) v\($0.version)" }.joined(separator: "、")
+                    noticeText = "发现可用更新：\(names)。"
+                }
+            } catch {
+                noticeText = "检查更新失败：\(error.localizedDescription)"
+            }
         }
     }
 
-    private func downloadExtension(_ id: ExtensionID) {
-        busyID = id
+    private func downloadExtension(_ id: ExtensionID, forceRefresh: Bool) {
         noticeText = nil
         Task {
-            defer { busyID = nil }
             do {
                 let meta: InstalledExtensionMetadata
                 do {
                     meta = try await extensionManager.downloadAndInstall(
                         id,
-                        manifestURLString: settings.extensionManifestURL
+                        manifestURLString: settings.extensionManifestURL,
+                        forceRefreshManifest: forceRefresh
                     )
+                } catch ExtensionManagerError.downloadCancelled {
+                    noticeText = "已取消下载「\(id.displayName)」。"
+                    return
                 } catch {
                     if let localFallback = ExtensionWorkflowCoordinator.localDevManifestURLString() {
                         meta = try await extensionManager.downloadAndInstall(
                             id,
-                            manifestURLString: localFallback
+                            manifestURLString: localFallback,
+                            forceRefreshManifest: forceRefresh
                         )
                     } else {
                         throw error
                     }
                 }
-                let kb = max(1, meta.sizeBytes / 1024)
-                noticeText = "已安装 \(id.displayName) v\(meta.version)（\(kb) KB，SHA-256 校验通过）。"
+                let sizeText = ByteCountFormatter.string(fromByteCount: meta.sizeBytes, countStyle: .file)
+                noticeText = "已安装 \(id.displayName) v\(meta.version)（\(sizeText)，SHA-256 与签名校验通过）。"
             } catch {
-                noticeText = "「\(id.displayName)」下载失败：\(error.localizedDescription)（本地调试可先运行 ./scripts/package-extensions.sh 生成离线清单）"
+                noticeText = "「\(id.displayName)」下载失败：\(error.localizedDescription)"
             }
         }
+    }
+
+    private func refreshLanguagePacks() async {
+        let availability = LanguageAvailability()
+        var rows: [LanguagePackRowItem] = []
+        for (src, dst, label) in Self.monitoredPairs {
+            let status = await availability.status(
+                from: Locale.Language(identifier: src),
+                to: Locale.Language(identifier: dst)
+            )
+            switch status {
+            case .installed:
+                rows.append(LanguagePackRowItem(id: "\(src)-\(dst)", sourceID: src, targetID: dst, label: label, statusText: "已安装（离线可用）", isInstalled: true, isDownloadable: false))
+            case .supported:
+                rows.append(LanguagePackRowItem(id: "\(src)-\(dst)", sourceID: src, targetID: dst, label: label, statusText: "未下载（可按需获取）", isInstalled: false, isDownloadable: true))
+            case .unsupported:
+                rows.append(LanguagePackRowItem(id: "\(src)-\(dst)", sourceID: src, targetID: dst, label: label, statusText: "系统不支持", isInstalled: false, isDownloadable: false))
+            @unknown default:
+                rows.append(LanguagePackRowItem(id: "\(src)-\(dst)", sourceID: src, targetID: dst, label: label, statusText: "未知状态", isInstalled: false, isDownloadable: false))
+            }
+        }
+        languagePacks = rows
     }
 }
 
@@ -472,6 +822,14 @@ private struct ExtensionsSettingsTab: View {
 private struct PermissionsAboutTab: View {
     @State private var permissions = PermissionManager.currentSnapshot()
     @State private var memorySample = MemoryFootprintMonitor.currentSample()
+    @State private var cacheSummary = TempCacheManager.inspect()
+    @State private var cacheNotice: String?
+
+    private var appVersionText: String {
+        let shortVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+        let buildVer = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "1"
+        return "SnipZL v\(shortVer) (Build \(buildVer)) · macOS 15.0+ 原生零重依赖"
+    }
 
     var body: some View {
         Form {
@@ -509,7 +867,7 @@ private struct PermissionsAboutTab: View {
                 }
             }
 
-            Section("轻量化运行自检") {
+            Section("轻量化运行自检与临时缓存") {
                 LabeledContent("主进程当前物理内存") {
                     HStack(spacing: 8) {
                         if let sample = memorySample {
@@ -526,8 +884,30 @@ private struct PermissionsAboutTab: View {
                     }
                 }
 
+                LabeledContent("临时缓存占用") {
+                    HStack(spacing: 8) {
+                        Text("\(cacheSummary.formattedSize)（\(cacheSummary.fileCount) 个临时文件）")
+                            .font(.body.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        Button("一键清理") {
+                            let freed = TempCacheManager.clearAll()
+                            cacheSummary = TempCacheManager.inspect()
+                            cacheNotice = freed > 0
+                                ? "已释放 \(ByteCountFormatter.string(fromByteCount: freed, countStyle: .file)) 临时缓存。"
+                                : "当前无残留临时缓存。"
+                        }
+                        .disabled(cacheSummary.fileCount == 0)
+                    }
+                }
+
+                if let cacheNotice {
+                    Text(cacheNotice)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
                 LabeledContent("版本与运行基线") {
-                    Text("SnipZL v0.1.0 (Phase 1 骨架) · macOS 15.0+ 原生零重依赖")
+                    Text(appVersionText)
                         .foregroundStyle(.secondary)
                 }
             }
@@ -536,6 +916,7 @@ private struct PermissionsAboutTab: View {
         .onAppear {
             permissions = PermissionManager.currentSnapshot()
             memorySample = MemoryFootprintMonitor.currentSample()
+            cacheSummary = TempCacheManager.inspect()
         }
     }
 

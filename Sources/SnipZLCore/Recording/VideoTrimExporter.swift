@@ -94,14 +94,16 @@ public enum VideoTrimExporter {
         return images
     }
 
-    /// Exports a trimmed `[startSeconds, endSeconds]` clip to `outputURL`.
+    /// Exports a trimmed `[startSeconds, endSeconds]` clip to `outputURL` as `.mp4` or `.mov`.
     /// Prefers `AVAssetExportPresetPassthrough` for instant lossless remuxing, falling back to hardware re-encode if needed.
     public static func trimVideo(
         sourceURL: URL,
         startSeconds: Double,
         endSeconds: Double,
         outputURL: URL,
-        preferPassthrough: Bool = true
+        container: RecordingContainer = .mp4,
+        preferPassthrough: Bool = true,
+        onProgress: (@Sendable (Double) -> Void)? = nil
     ) async throws -> URL {
         guard endSeconds > startSeconds + 0.05 else {
             throw VideoTrimError.invalidRange
@@ -120,6 +122,10 @@ public enum VideoTrimExporter {
         let end = CMTime(seconds: endSeconds, preferredTimescale: 600)
         let timeRange = CMTimeRange(start: start, end: end)
 
+        let fileType: AVFileType = (container == .mov || outputURL.pathExtension.lowercased() == "mov")
+            ? .mov
+            : .mp4
+
         let presets = preferPassthrough
             ? [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality]
             : [AVAssetExportPresetHighestQuality]
@@ -132,13 +138,28 @@ public enum VideoTrimExporter {
             session.timeRange = timeRange
             session.shouldOptimizeForNetworkUse = true
 
-            do {
-                if FileManager.default.fileExists(atPath: outputURL.path) {
-                    try? FileManager.default.removeItem(at: outputURL)
+            if FileManager.default.fileExists(atPath: outputURL.path) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+
+            nonisolated(unsafe) let progressSession = session
+            let progressTask: Task<Void, Never>? = onProgress.map { callback in
+                Task.detached(priority: .utility) {
+                    for await state in progressSession.states(updateInterval: 0.1) {
+                        if case .exporting(let progress) = state {
+                            callback(progress.fractionCompleted)
+                        }
+                    }
                 }
-                try await session.export(to: outputURL, as: .mp4)
+            }
+
+            do {
+                try await session.export(to: outputURL, as: fileType)
+                progressTask?.cancel()
+                onProgress?(1.0)
                 return outputURL
             } catch {
+                progressTask?.cancel()
                 lastError = error
             }
         }

@@ -39,7 +39,8 @@ let package = Package(
                 .linkedFramework("Accelerate"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("ServiceManagement"),
-                .linkedFramework("CryptoKit")
+                .linkedFramework("CryptoKit"),
+                .linkedFramework("Security")
             ]
         ),
         .executableTarget(
@@ -50,7 +51,8 @@ let package = Package(
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("ScreenCaptureKit"),
                 .linkedFramework("AVKit"),
-                .linkedFramework("Translation")
+                .linkedFramework("Translation"),
+                .linkedFramework("UserNotifications")
             ]
         ),
         .executableTarget(

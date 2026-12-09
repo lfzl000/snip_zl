@@ -184,6 +184,7 @@ final class RecordingSessionController {
     private let settings: AppSettings
     private let sessionManager: SessionManager
     private let hotkeyManager: GlobalHotkeyManager
+    private let onElapsedSecondsChanged: (Int) -> Void
     private let onFinished: () -> Void
 
     private var selectionPanels: [(panel: RecordSelectionOverlayPanel, view: RecordSelectionOverlayView)] = []
@@ -209,11 +210,13 @@ final class RecordingSessionController {
         settings: AppSettings,
         sessionManager: SessionManager,
         hotkeyManager: GlobalHotkeyManager,
+        onElapsedSecondsChanged: @escaping (Int) -> Void = { _ in },
         onFinished: @escaping () -> Void
     ) {
         self.settings = settings
         self.sessionManager = sessionManager
         self.hotkeyManager = hotkeyManager
+        self.onElapsedSecondsChanged = onElapsedSecondsChanged
         self.onFinished = onFinished
     }
 
@@ -281,7 +284,7 @@ final class RecordingSessionController {
         if let target = activeEntry ?? selectionPanels.first {
             target.panel.makeKeyAndOrderFront(nil)
             target.panel.makeFirstResponder(target.view)
-            target.view.initializeIfMouseInside()
+            target.view.initializeIfMouseInside(restoreLastRegion: false)
         }
     }
 
@@ -370,10 +373,9 @@ final class RecordingSessionController {
     }
 
     private func launchRecordingEngine(selection: RecordSelectionOverlayView.SelectionResult) {
-        let tempDir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("com.snipzl/temp", isDirectory: true)
-            ?? FileManager.default.temporaryDirectory
-        let tempURL = tempDir.appendingPathComponent("snipzl_rec_\(Int(Date().timeIntervalSince1970)).mp4")
+        let tempDir = TempCacheManager.recordingTempDirectory
+        let ext = settings.recordingContainer.fileExtension
+        let tempURL = tempDir.appendingPathComponent("snipzl_rec_\(Int(Date().timeIntervalSince1970)).\(ext)")
 
         let scale = selection.screen.backingScaleFactor
         let pixelSize = CGSize(
@@ -392,6 +394,7 @@ final class RecordingSessionController {
             audio: settings.recordingAudio,
             frameRate: settings.recordingFrameRate,
             codec: settings.recordingCodec,
+            container: settings.recordingContainer,
             showsCursor: settings.recordingShowsCursor,
             countdownSeconds: settings.recordingCountdown
         )
@@ -407,6 +410,17 @@ final class RecordingSessionController {
                 self?.handleRecordingRuntimeError(error)
             }
         }
+        engine.onLowDiskSpaceAutoStop = { [weak self] availableMB in
+            Task { @MainActor in
+                EphemeralToastHUD.show("磁盘空间不足（剩余 \(availableMB) MB），已自动停止并保存录屏", forceHUD: true)
+                self?.stopRecording()
+            }
+        }
+        engine.onAudioDeviceNotice = { notice in
+            Task { @MainActor in
+                EphemeralToastHUD.show(notice, forceHUD: true)
+            }
+        }
         recorderEngine = engine
 
         Task { @MainActor [weak self] in
@@ -416,6 +430,7 @@ final class RecordingSessionController {
                 self.hotkeyManager.setRecordingActive(true)
                 self.sessionManager.transition(to: .recording)
                 self.presentRecordingUI(for: selection, audioSummary: config.audio.modeSummary)
+                self.onElapsedSecondsChanged(0)
                 self.startElapsedTimer()
             } catch {
                 self.recorderEngine = nil
@@ -497,6 +512,7 @@ final class RecordingSessionController {
                 if !self.isPaused {
                     self.elapsedSeconds += 1
                     self.hudView?.update(elapsedSeconds: self.elapsedSeconds, isPaused: false)
+                    self.onElapsedSecondsChanged(self.elapsedSeconds)
                 }
             }
         }
@@ -550,7 +566,7 @@ final class RecordingSessionController {
         }
     }
 
-    private func cancelAndDiscardRecording() {
+    func cancelAndDiscardRecording() {
         guard let engine = recorderEngine else {
             finishAll()
             return
@@ -585,7 +601,8 @@ final class RecordingSessionController {
     private func saveRecordingDirectly(from tempURL: URL) {
         let dir = URL(fileURLWithPath: settings.saveDirectoryPath, isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let name = settings.makeFileName(type: "recording", fileExtension: "mp4")
+        let ext = tempURL.pathExtension.isEmpty ? settings.recordingContainer.fileExtension : tempURL.pathExtension
+        let name = settings.makeFileName(type: "recording", fileExtension: ext)
         let dest = dir.appendingPathComponent(name)
         do {
             if FileManager.default.fileExists(atPath: dest.path) {

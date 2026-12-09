@@ -3,12 +3,15 @@ import SnipZLCore
 import SwiftUI
 import Translation
 
-/// Coordinates on-demand extension installation + out-of-process OCR & Offline Translation workflows.
+/// Coordinates on-demand extension installation (native download progress card) + out-of-process OCR & Offline Translation workflows.
 @MainActor
 final class ExtensionWorkflowCoordinator {
     private let settings: AppSettings
     private let extensionManager: ExtensionManager
+    var onRequestRecapture: ((Bool) -> Void)?
+
     private var activeWindowController: TextResultWindowController?
+    private var activeDownloadController: ExtensionDownloadWindowController?
 
     init(settings: AppSettings, extensionManager: ExtensionManager) {
         self.settings = settings
@@ -30,66 +33,67 @@ final class ExtensionWorkflowCoordinator {
         return nil
     }
 
-    /// Ensures required extension(s) are installed via on-demand secondary download before running the task.
-    func ensureExtensionsInstalled(_ required: [ExtensionID]) async -> Bool {
-        let missing = required.filter { !extensionManager.isInstalled($0) }
-        guard !missing.isEmpty else { return true }
-
-        let names = missing.map(\.displayName).joined(separator: "、")
-        let alert = NSAlert()
-        alert.messageText = "需要下载按需扩展资源"
-        alert.informativeText = """
-        即将使用的功能依赖以下按需扩展：\(names)
-
-        • 扩展存放于 ~/Library/Application Support/SnipZL/Extensions/（不增大主程序体积）
-        • 下载后执行 SHA-256 校验，并以独立短命子进程运行，闲置 15 秒自动退出释放内存
-        • 可随时在「偏好设置 → 扩展与资源」一键卸载
-        """
-        alert.alertStyle = .informational
-        alert.addButton(withTitle: "立即下载并启用")
-        alert.addButton(withTitle: "取消")
-
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else {
-            return false
-        }
-
-        for extID in missing {
-            do {
-                _ = try await downloadWithFallback(extID)
-            } catch {
-                let errAlert = NSAlert()
-                errAlert.messageText = "扩展「\(extID.displayName)」下载失败"
-                errAlert.informativeText = """
-                \(error.localizedDescription)
-
-                如在本地开发测试阶段尚未发布 GitHub Releases，请先运行 ./scripts/package-extensions.sh 生成本地扩展资源包后再试。
-                """
-                errAlert.alertStyle = .warning
-                NSApp.activate(ignoringOtherApps: true)
-                errAlert.runModal()
-                return false
+    func fetchManifestWithFallback() async throws -> (manifest: ExtensionManifest, sourceURL: String) {
+        do {
+            let m = try await extensionManager.fetchManifest(from: settings.extensionManifestURL)
+            return (m, settings.extensionManifestURL)
+        } catch {
+            if let local = Self.localDevManifestURLString() {
+                let m = try await extensionManager.fetchManifest(from: local)
+                return (m, local)
             }
+            throw error
         }
-
-        EphemeralToastHUD.show("扩展已下载校验并就绪：\(names)")
-        return true
     }
 
-    func downloadWithFallback(_ extID: ExtensionID) async throws -> InstalledExtensionMetadata {
+    func downloadWithFallback(
+        _ extID: ExtensionID,
+        forceRefreshManifest: Bool = false
+    ) async throws -> InstalledExtensionMetadata {
         do {
             return try await extensionManager.downloadAndInstall(
                 extID,
-                manifestURLString: settings.extensionManifestURL
+                manifestURLString: settings.extensionManifestURL,
+                forceRefreshManifest: forceRefreshManifest
             )
+        } catch ExtensionManagerError.downloadCancelled {
+            throw ExtensionManagerError.downloadCancelled
         } catch {
             if let localManifest = Self.localDevManifestURLString() {
                 return try await extensionManager.downloadAndInstall(
                     extID,
-                    manifestURLString: localManifest
+                    manifestURLString: localManifest,
+                    forceRefreshManifest: forceRefreshManifest
                 )
             }
             throw error
+        }
+    }
+
+    /// Ensures required extension(s) are installed via a native on-demand download card with live progress, speed, cancel, and retry.
+    func ensureExtensionsInstalled(_ required: [ExtensionID]) async -> Bool {
+        let missing = required.filter { !extensionManager.isInstalled($0) }
+        guard !missing.isEmpty else { return true }
+
+        return await withCheckedContinuation { continuation in
+            activeDownloadController?.close()
+            let controller = ExtensionDownloadWindowController(
+                missingExtensions: missing,
+                settings: settings,
+                extensionManager: extensionManager,
+                coordinator: self,
+                onFinished: { [weak self] succeeded in
+                    self?.activeDownloadController = nil
+                    if succeeded {
+                        let names = missing.map(\.displayName).joined(separator: "、")
+                        EphemeralToastHUD.show("扩展已下载校验并就绪：\(names)")
+                    }
+                    continuation.resume(returning: succeeded)
+                }
+            )
+            activeDownloadController = controller
+            NSApp.activate(ignoringOtherApps: true)
+            controller.showWindow(nil)
         }
     }
 
@@ -113,6 +117,11 @@ final class ExtensionWorkflowCoordinator {
             settings: settings,
             extensionManager: extensionManager,
             coordinator: self,
+            onRecapture: { [weak self] wantsTranslate in
+                self?.activeWindowController?.close()
+                self?.activeWindowController = nil
+                self?.onRequestRecapture?(wantsTranslate)
+            },
             onClose: { [weak self] in
                 self?.activeWindowController = nil
             }
@@ -123,55 +132,340 @@ final class ExtensionWorkflowCoordinator {
     }
 
     func teardown() {
+        activeDownloadController?.close()
+        activeDownloadController = nil
         activeWindowController?.close()
         activeWindowController = nil
+        ExtensionHelperSessionPool.shared.shutdownAll()
+    }
+}
+
+// MARK: - Native On-Demand Download Card (PRD §4.5.3)
+
+@MainActor
+private final class ExtensionDownloadCardModel: ObservableObject {
+    let missingExtensions: [ExtensionID]
+    @Published var manifestEntries: [ExtensionID: ExtensionManifestEntry] = [:]
+    @Published var sourceDisplayURL: String
+    @Published var isLoadingManifest = false
+    @Published var isDownloading = false
+    @Published var activeModuleID: ExtensionID?
+    @Published var errorMessage: String?
+
+    private let settings: AppSettings
+    private let extensionManager: ExtensionManager
+    private unowned let coordinator: ExtensionWorkflowCoordinator
+    private var runTask: Task<Void, Never>?
+
+    init(
+        missingExtensions: [ExtensionID],
+        settings: AppSettings,
+        extensionManager: ExtensionManager,
+        coordinator: ExtensionWorkflowCoordinator
+    ) {
+        self.missingExtensions = missingExtensions
+        self.settings = settings
+        self.extensionManager = extensionManager
+        self.coordinator = coordinator
+        self.sourceDisplayURL = settings.extensionManifestURL
+    }
+
+    func loadManifestMetadata() {
+        isLoadingManifest = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isLoadingManifest = false }
+            if let (manifest, source) = try? await self.coordinator.fetchManifestWithFallback() {
+                self.sourceDisplayURL = source
+                var map: [ExtensionID: ExtensionManifestEntry] = [:]
+                for entry in manifest.modules {
+                    map[entry.id] = entry
+                }
+                self.manifestEntries = map
+            }
+        }
+    }
+
+    var totalEstimatedSizeText: String {
+        let sum = missingExtensions.compactMap { manifestEntries[$0]?.sizeBytes }.reduce(0, +)
+        if sum > 0 {
+            return ByteCountFormatter.string(fromByteCount: sum, countStyle: .file)
+        }
+        return "约 0.5–1.5 MB"
+    }
+
+    func startDownload(onCompleted: @escaping () -> Void) {
+        guard !isDownloading else { return }
+        isDownloading = true
+        errorMessage = nil
+
+        runTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.isDownloading = false
+                self.activeModuleID = nil
+            }
+            for extID in self.missingExtensions {
+                if self.extensionManager.isInstalled(extID) { continue }
+                self.activeModuleID = extID
+                do {
+                    _ = try await self.coordinator.downloadWithFallback(extID, forceRefreshManifest: false)
+                } catch ExtensionManagerError.downloadCancelled {
+                    self.errorMessage = "下载已取消，可点击「重试下载」继续。"
+                    return
+                } catch {
+                    self.errorMessage = "\(extID.displayName) 下载失败：\(error.localizedDescription)"
+                    return
+                }
+            }
+            onCompleted()
+        }
+    }
+
+    func cancelActiveDownload() {
+        runTask?.cancel()
+        runTask = nil
+        for extID in missingExtensions {
+            extensionManager.cancelDownload(for: extID)
+        }
+        isDownloading = false
+        activeModuleID = nil
+    }
+}
+
+private struct ExtensionDownloadCardView: View {
+    @ObservedObject var model: ExtensionDownloadCardModel
+    @ObservedObject var extensionManager: ExtensionManager
+    let onSucceeded: () -> Void
+    let onCancelClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: "arrow.down.circle.fill")
+                    .font(.system(size: 28))
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("按需下载扩展资源")
+                        .font(.headline)
+                    Text("下载校验完成后将自动继续本次操作，无需重新截图")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(model.missingExtensions) { extID in
+                    let state = extensionManager.state(for: extID)
+                    let entry = model.manifestEntries[extID]
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text(extID.displayName)
+                                .font(.subheadline.weight(.semibold))
+                            if let entry {
+                                Text("v\(entry.version) · \(ByteCountFormatter.string(fromByteCount: entry.sizeBytes, countStyle: .file))")
+                                    .font(.caption2.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Text(state.statusLabel)
+                                .font(.caption2)
+                                .foregroundStyle(state.isInstalled ? .green : .secondary)
+                        }
+                        Text(extID.summary)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+
+                        if case .downloading(let progress) = state {
+                            VStack(alignment: .leading, spacing: 2) {
+                                ProgressView(value: progress.fraction)
+                                HStack {
+                                    Text("\(ByteCountFormatter.string(fromByteCount: progress.downloadedBytes, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: max(progress.totalBytes, progress.downloadedBytes), countStyle: .file))")
+                                    Spacer()
+                                    Text(progress.formattedSpeed)
+                                }
+                                .font(.caption2.monospacedDigit())
+                                .foregroundStyle(.secondary)
+                            }
+                        } else if case .verifying = state {
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.mini)
+                                Text("正在校验 SHA-256 与代码签名…")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 3) {
+                Text("• 总计下载大小：\(model.totalEstimatedSizeText)（翻译离线语言包将在首次使用对应语种时按需下载）")
+                Text("• 存放位置：~/Library/Application Support/SnipZL/Extensions/（独立于主包，不占待机内存）")
+                Text("• 下载来源：\(model.sourceDisplayURL)")
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+
+            if let error = model.errorMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(error)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
+            }
+
+            Divider()
+
+            HStack {
+                Button(model.isDownloading ? "取消下载" : "稍后") {
+                    if model.isDownloading {
+                        model.cancelActiveDownload()
+                    } else {
+                        onCancelClose()
+                    }
+                }
+                Spacer()
+                Button(model.errorMessage != nil ? "重试下载" : "立即下载并启用") {
+                    model.startDownload(onCompleted: onSucceeded)
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isDownloading)
+            }
+        }
+        .padding(16)
+        .frame(width: 480)
+        .onAppear {
+            model.loadManifestMetadata()
+        }
+    }
+}
+
+@MainActor
+private final class ExtensionDownloadWindowController: NSWindowController, NSWindowDelegate {
+    private let model: ExtensionDownloadCardModel
+    private let onFinished: (Bool) -> Void
+    private var didFinish = false
+
+    init(
+        missingExtensions: [ExtensionID],
+        settings: AppSettings,
+        extensionManager: ExtensionManager,
+        coordinator: ExtensionWorkflowCoordinator,
+        onFinished: @escaping (Bool) -> Void
+    ) {
+        self.model = ExtensionDownloadCardModel(
+            missingExtensions: missingExtensions,
+            settings: settings,
+            extensionManager: extensionManager,
+            coordinator: coordinator
+        )
+        self.onFinished = onFinished
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 480, height: 340),
+            styleMask: [.titled, .closable],
+            backing: .buffered,
+            defer: true
+        )
+        window.title = "按需扩展下载 — SnipZL"
+        window.isReleasedWhenClosed = false
+        window.center()
+
+        super.init(window: window)
+        window.delegate = self
+
+        let view = ExtensionDownloadCardView(
+            model: model,
+            extensionManager: extensionManager,
+            onSucceeded: { [weak self] in
+                self?.finish(succeeded: true)
+            },
+            onCancelClose: { [weak self] in
+                self?.finish(succeeded: false)
+            }
+        )
+        window.contentViewController = NSHostingController(rootView: view)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    private func finish(succeeded: Bool) {
+        guard !didFinish else { return }
+        didFinish = true
+        close()
+        onFinished(succeeded)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        model.cancelActiveDownload()
+        window?.contentViewController = nil
+        if !didFinish {
+            didFinish = true
+            onFinished(false)
+        }
     }
 }
 
 // MARK: - Result ViewModel & SwiftUI Window
 
-private struct LanguageOption: Identifiable, Hashable {
-    let id: String
-    let label: String
-
-    static let targets: [LanguageOption] = [
-        LanguageOption(id: "zh-Hans", label: "简体中文"),
-        LanguageOption(id: "en-US", label: "English"),
-        LanguageOption(id: "ja-JP", label: "日本語"),
-        LanguageOption(id: "ko-KR", label: "한국어"),
-        LanguageOption(id: "fr-FR", label: "Français"),
-        LanguageOption(id: "de-DE", label: "Deutsch"),
-        LanguageOption(id: "es-ES", label: "Español")
-    ]
-}
-
 @MainActor
 private final class TextResultViewModel: ObservableObject {
     @Published var isBusyOCR = false
     @Published var isBusyTranslate = false
+    @Published var isRepairingExtension = false
     @Published var rawOCRText = ""
     @Published var mergedOCRText = ""
     @Published var editableSourceText = ""
+    @Published var ocrBlocks: [OCRTextBlock] = []
+    @Published var selectedBlockID: Int?
+    @Published var previewImage: NSImage?
+    @Published var showOriginalOverlayView = false
+    @Published var noTextDetected = false
+
     @Published var useMergedParagraphs = true
     @Published var showTranslationSection = false
     @Published var showBilingualView = true
     @Published var translatedText = ""
+    /// `"auto"` means auto-detect via NaturalLanguage.
+    @Published var sourceLanguageSelection: String = "auto"
     @Published var detectedSourceLanguage: String?
     @Published var targetLanguageID: String
     @Published var errorMessage: String?
+    @Published var failedExtensionID: ExtensionID?
     @Published var pendingLanguagePackDownload: (source: String, target: String)?
-    @Published var translationDownloadConfig: TranslationSession.Configuration?
+    @Published var translationTaskConfig: TranslationSession.Configuration?
+    @Published var translationTaskNonce = UUID()
 
+    private var sourceCGImage: CGImage?
     private let settings: AppSettings
     private let extensionManager: ExtensionManager
     private unowned let coordinator: ExtensionWorkflowCoordinator
 
     init(
+        initialImage: CGImage,
         settings: AppSettings,
         extensionManager: ExtensionManager,
         coordinator: ExtensionWorkflowCoordinator,
         autoTranslate: Bool
     ) {
+        self.sourceCGImage = initialImage
+        self.previewImage = NSImage(
+            cgImage: initialImage,
+            size: NSSize(width: initialImage.width, height: initialImage.height)
+        )
         self.settings = settings
         self.extensionManager = extensionManager
         self.coordinator = coordinator
@@ -179,11 +473,19 @@ private final class TextResultViewModel: ObservableObject {
         self.showTranslationSection = autoTranslate
     }
 
-    func executeOCR(on cgImage: CGImage, thenTranslate: Bool) {
+    func releaseImageResources() {
+        sourceCGImage = nil
+        previewImage = nil
+        ocrBlocks.removeAll()
+    }
+
+    func executeOCR(thenTranslate: Bool) {
+        guard let cgImage = sourceCGImage else { return }
         isBusyOCR = true
         errorMessage = nil
+        failedExtensionID = nil
+        noTextDetected = false
 
-        // Persist image to ephemeral temp file for out-of-process OCR Helper, deleted right after recognition
         guard let pngData = AnnotationRenderer.encode(image: cgImage, format: .png) else {
             isBusyOCR = false
             errorMessage = "无法编码截图数据"
@@ -192,6 +494,7 @@ private final class TextResultViewModel: ObservableObject {
 
         let tempURL = FileManager.default.temporaryDirectory
             .appendingPathComponent("snipzl_ocr_\(UUID().uuidString).png")
+        let languages = settings.ocrRecognitionLanguages
 
         Task { @MainActor [weak self] in
             guard let self else { return }
@@ -205,21 +508,25 @@ private final class TextResultViewModel: ObservableObject {
                 let execURL = try self.extensionManager.executableURL(for: .ocr)
                 let response = try await ExtensionIPCClient.runRequest(
                     executableURL: execURL,
-                    request: OCRRequest(imagePath: tempURL.path),
-                    responseType: OCRResponse.self
+                    request: OCRRequest(imagePath: tempURL.path, languages: languages),
+                    responseType: OCRResponse.self,
+                    timeoutSeconds: 12
                 )
 
                 guard response.ok else {
+                    self.failedExtensionID = .ocr
                     self.errorMessage = response.error ?? "文字识别失败"
                     return
                 }
 
                 self.rawOCRText = response.rawText
                 self.mergedOCRText = response.mergedText
+                self.ocrBlocks = response.blocks
                 self.editableSourceText = self.useMergedParagraphs ? response.mergedText : response.rawText
 
                 if self.editableSourceText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    self.errorMessage = "未在选区内识别到文字"
+                    self.noTextDetected = true
+                    self.errorMessage = "未在选区内检测到文字，可重新框选包含文字的区域。"
                     return
                 }
 
@@ -228,6 +535,7 @@ private final class TextResultViewModel: ObservableObject {
                     await self.executeTranslation()
                 }
             } catch {
+                self.failedExtensionID = .ocr
                 self.errorMessage = error.localizedDescription
             }
         }
@@ -236,6 +544,17 @@ private final class TextResultViewModel: ObservableObject {
     func toggleParagraphMerge(_ merge: Bool) {
         useMergedParagraphs = merge
         editableSourceText = merge ? mergedOCRText : rawOCRText
+    }
+
+    func swapLanguages() {
+        let effectiveSource = (sourceLanguageSelection == "auto")
+            ? (detectedSourceLanguage ?? "en-US")
+            : sourceLanguageSelection
+        let previousTarget = targetLanguageID
+        sourceLanguageSelection = previousTarget
+        targetLanguageID = effectiveSource
+        settings.translateTargetLanguage = targetLanguageID
+        Task { await executeTranslation() }
     }
 
     func executeTranslation() async {
@@ -247,6 +566,7 @@ private final class TextResultViewModel: ObservableObject {
 
         showTranslationSection = true
         errorMessage = nil
+        failedExtensionID = nil
         pendingLanguagePackDownload = nil
         settings.translateTargetLanguage = targetLanguageID
 
@@ -257,12 +577,15 @@ private final class TextResultViewModel: ObservableObject {
         isBusyTranslate = true
         defer { isBusyTranslate = false }
 
+        let reqSource: String? = (sourceLanguageSelection == "auto") ? nil : sourceLanguageSelection
+
         do {
             let execURL = try extensionManager.executableURL(for: .translate)
             let response = try await ExtensionIPCClient.runRequest(
                 executableURL: execURL,
-                request: TranslateRequest(text: text, sourceLanguage: nil, targetLanguage: targetLanguageID),
-                responseType: TranslateResponse.self
+                request: TranslateRequest(text: text, sourceLanguage: reqSource, targetLanguage: targetLanguageID),
+                responseType: TranslateResponse.self,
+                timeoutSeconds: 12
             )
 
             detectedSourceLanguage = response.detectedSourceLanguage
@@ -270,32 +593,151 @@ private final class TextResultViewModel: ObservableObject {
 
             if response.ok {
                 translatedText = response.translatedText
+            } else if response.languagePackInstalled {
+                // macOS 15.x: language pack is already installed locally -> invoke seamless session automatically (zero extra click)
+                let src = response.detectedSourceLanguage ?? reqSource ?? "en-US"
+                let dst = response.resolvedTargetLanguage
+                triggerTranslationSession(source: src, target: dst)
             } else if response.needsLanguagePackDownload {
-                let src = response.detectedSourceLanguage ?? "en-US"
+                let src = response.detectedSourceLanguage ?? reqSource ?? "en-US"
                 let dst = response.resolvedTargetLanguage
                 pendingLanguagePackDownload = (source: src, target: dst)
                 errorMessage = response.error
             } else {
+                failedExtensionID = .translate
                 errorMessage = response.error ?? "离线翻译失败"
             }
         } catch {
+            failedExtensionID = .translate
             errorMessage = error.localizedDescription
         }
     }
 
     func triggerSystemLanguagePackDownload() {
         guard let pair = pendingLanguagePackDownload else { return }
-        translationDownloadConfig = TranslationSession.Configuration(
-            source: Locale.Language(identifier: pair.source),
-            target: Locale.Language(identifier: pair.target)
+        triggerTranslationSession(source: pair.source, target: pair.target)
+    }
+
+    private func triggerTranslationSession(source: String, target: String) {
+        isBusyTranslate = true
+        translationTaskNonce = UUID()
+        translationTaskConfig = TranslationSession.Configuration(
+            source: Locale.Language(identifier: source),
+            target: Locale.Language(identifier: target)
         )
+    }
+
+    func retryFailedOperation() {
+        if failedExtensionID == .translate || showTranslationSection && !editableSourceText.isEmpty {
+            Task { await executeTranslation() }
+        } else {
+            executeOCR(thenTranslate: showTranslationSection)
+        }
+    }
+
+    func repairAndReinstallFailedExtension() {
+        guard let extID = failedExtensionID else { return }
+        isRepairingExtension = true
+        errorMessage = nil
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { self.isRepairingExtension = false }
+            do {
+                try? self.extensionManager.uninstall(extID)
+                _ = try await self.coordinator.downloadWithFallback(extID, forceRefreshManifest: true)
+                self.failedExtensionID = nil
+                EphemeralToastHUD.show("已修复重装扩展「\(extID.displayName)」")
+                self.retryFailedOperation()
+            } catch {
+                self.errorMessage = "修复重装失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+/// Interactive original-image comparison view overlaying recognized Vision text boxes (PRD §4.6.3).
+private struct OCRImageOverlayComparisonView: View {
+    let image: NSImage
+    let blocks: [OCRTextBlock]
+    @Binding var selectedBlockID: Int?
+
+    var body: some View {
+        VStack(spacing: 6) {
+            GeometryReader { geo in
+                let imgSize = image.size
+                let aspect = imgSize.width / max(1, imgSize.height)
+                let fitW = min(geo.size.width, geo.size.height * aspect)
+                let fitH = fitW / max(0.01, aspect)
+
+                ZStack(alignment: .topLeading) {
+                    Image(nsImage: image)
+                        .resizable()
+                        .frame(width: fitW, height: fitH)
+
+                    ForEach(blocks) { block in
+                        let isSelected = selectedBlockID == block.id
+                        Rectangle()
+                            .fill(isSelected ? Color.accentColor.opacity(0.28) : Color.yellow.opacity(0.14))
+                            .overlay(
+                                Rectangle()
+                                    .stroke(isSelected ? Color.accentColor : Color.orange.opacity(0.85), lineWidth: isSelected ? 2 : 1)
+                            )
+                            .frame(
+                                width: max(4, block.width * fitW),
+                                height: max(4, block.height * fitH)
+                            )
+                            .offset(
+                                x: block.x * fitW,
+                                y: block.y * fitH
+                            )
+                            .onTapGesture {
+                                selectedBlockID = block.id
+                            }
+                            .help(block.text)
+                    }
+                }
+                .frame(width: fitW, height: fitH)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+            .background(Color.black.opacity(0.22), in: RoundedRectangle(cornerRadius: 6))
+
+            if let id = selectedBlockID, let block = blocks.first(where: { $0.id == id }) {
+                HStack(spacing: 6) {
+                    Text("框选核对：")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                    Text(block.text)
+                        .font(.caption)
+                        .textSelection(.enabled)
+                        .lineLimit(2)
+                    Spacer()
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 5))
+            } else {
+                Text("已定位 \(blocks.count) 处文字区域，点击黄色文字框可逐行核对原图")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
 private struct TextResultView: View {
     @ObservedObject var vm: TextResultViewModel
     @Binding var isPinned: Bool
+    let onRecapture: (Bool) -> Void
     let onCopyAndMaybeClose: (String) -> Void
+    let onCloseWindow: () -> Void
+
+    private func labelForLanguage(_ id: String?) -> String {
+        guard let id else { return "自动检测" }
+        if let found = SupportedLanguageOption.translationLanguages.first(where: { $0.id == id }) {
+            return found.displayName
+        }
+        return id
+    }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -305,6 +747,12 @@ private struct TextResultView: View {
                     .font(.headline)
 
                 Spacer()
+
+                if vm.previewImage != nil {
+                    Toggle("原图对照", isOn: $vm.showOriginalOverlayView)
+                        .toggleStyle(.checkbox)
+                        .controlSize(.small)
+                }
 
                 if !vm.showTranslationSection {
                     Toggle("智能合并断行", isOn: Binding(
@@ -326,20 +774,38 @@ private struct TextResultView: View {
             }
 
             if vm.showTranslationSection {
-                HStack(spacing: 8) {
-                    Text("源语言：\(vm.detectedSourceLanguage ?? "自动检测")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Image(systemName: "arrow.right")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Picker("目标语言", selection: $vm.targetLanguageID) {
-                        ForEach(LanguageOption.targets) { opt in
-                            Text(opt.label).tag(opt.id)
+                HStack(spacing: 6) {
+                    Picker("源语言", selection: $vm.sourceLanguageSelection) {
+                        Text(vm.detectedSourceLanguage == nil ? "自动检测" : "自动（\(labelForLanguage(vm.detectedSourceLanguage))）")
+                            .tag("auto")
+                        ForEach(SupportedLanguageOption.translationLanguages) { opt in
+                            Text(opt.displayName).tag(opt.id)
                         }
                     }
                     .labelsHidden()
-                    .frame(width: 110)
+                    .frame(width: 122)
+                    .controlSize(.small)
+                    .onChange(of: vm.sourceLanguageSelection) { _, _ in
+                        Task { await vm.executeTranslation() }
+                    }
+
+                    Button {
+                        vm.swapLanguages()
+                    } label: {
+                        Image(systemName: "arrow.left.arrow.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("一键互换源语言与目标语言")
+                    .disabled(vm.isBusyTranslate)
+
+                    Picker("目标语言", selection: $vm.targetLanguageID) {
+                        ForEach(SupportedLanguageOption.translationLanguages) { opt in
+                            Text(opt.displayName).tag(opt.id)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 106)
                     .controlSize(.small)
                     .onChange(of: vm.targetLanguageID) { _, _ in
                         Task { await vm.executeTranslation() }
@@ -360,25 +826,49 @@ private struct TextResultView: View {
             }
 
             if let error = vm.errorMessage {
-                HStack {
+                HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .foregroundStyle(.orange)
                     Text(error)
                         .font(.caption)
                     Spacer()
-                    if vm.pendingLanguagePackDownload != nil {
+
+                    if vm.noTextDetected {
+                        Button("重新框选") {
+                            onRecapture(vm.showTranslationSection)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        Button("关闭") {
+                            onCloseWindow()
+                        }
+                        .controlSize(.small)
+                    } else if vm.pendingLanguagePackDownload != nil {
                         Button("下载系统离线语言包") {
                             vm.triggerSystemLanguagePackDownload()
                         }
                         .buttonStyle(.borderedProminent)
                         .controlSize(.small)
+                    } else if vm.failedExtensionID != nil {
+                        Button("重试") {
+                            vm.retryFailedOperation()
+                        }
+                        .controlSize(.small)
+                        .disabled(vm.isRepairingExtension)
+
+                        Button(vm.isRepairingExtension ? "修复中…" : "一键修复重装") {
+                            vm.repairAndReinstallFailedExtension()
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(vm.isRepairingExtension)
                     }
                 }
                 .padding(8)
                 .background(Color.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 6))
             }
 
-            // Content area
+            // Content area (supports side-by-side original image + recognized bounding boxes)
             if vm.isBusyOCR {
                 VStack(spacing: 8) {
                     ProgressView()
@@ -387,45 +877,65 @@ private struct TextResultView: View {
                         .foregroundStyle(.secondary)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if vm.showTranslationSection {
-                VSplitView {
-                    if vm.showBilingualView {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text("原文（可编辑）")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            TextEditor(text: $vm.editableSourceText)
-                                .font(.system(.body))
-                                .frame(minHeight: 90)
-                        }
-                        .padding(.bottom, 4)
+            } else {
+                HSplitView {
+                    if vm.showOriginalOverlayView, let preview = vm.previewImage {
+                        OCRImageOverlayComparisonView(
+                            image: preview,
+                            blocks: vm.ocrBlocks,
+                            selectedBlockID: $vm.selectedBlockID
+                        )
+                        .frame(minWidth: 220, maxWidth: .infinity, maxHeight: .infinity)
+                        .padding(.trailing, 6)
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
-                        HStack {
-                            Text("译文（macOS 原生离线翻译）")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                            if vm.isBusyTranslate {
-                                ProgressView().controlSize(.mini)
+                    if vm.showTranslationSection {
+                        VSplitView {
+                            if vm.showBilingualView {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text("原文（可编辑）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    TextEditor(text: $vm.editableSourceText)
+                                        .font(.system(.body))
+                                        .frame(minHeight: 90)
+                                }
+                                .padding(.bottom, 4)
                             }
+
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text("译文（macOS 原生离线翻译）")
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                    if vm.isBusyTranslate {
+                                        ProgressView().controlSize(.mini)
+                                    }
+                                }
+                                TextEditor(text: $vm.translatedText)
+                                    .font(.system(.body))
+                                    .frame(minHeight: 110)
+                            }
+                            .padding(.top, 4)
                         }
-                        TextEditor(text: $vm.translatedText)
+                        .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
+                    } else {
+                        TextEditor(text: $vm.editableSourceText)
                             .font(.system(.body))
-                            .frame(minHeight: 110)
+                            .frame(minWidth: 260, maxWidth: .infinity, maxHeight: .infinity)
                     }
-                    .padding(.top, 4)
                 }
-            } else {
-                TextEditor(text: $vm.editableSourceText)
-                    .font(.system(.body))
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
 
             Divider()
 
             // Footer action buttons
             HStack(spacing: 8) {
+                Button("重新框选") {
+                    onRecapture(vm.showTranslationSection)
+                }
+                .controlSize(.regular)
+
                 if !vm.showTranslationSection {
                     Button {
                         Task { await vm.executeTranslation() }
@@ -461,21 +971,24 @@ private struct TextResultView: View {
             }
         }
         .padding(14)
-        .frame(minWidth: 460, minHeight: 340)
-        // Only invoked on demand when a macOS offline language pack needs downloading
-        .translationTask(vm.translationDownloadConfig) { session in
+        .frame(minWidth: vm.showOriginalOverlayView ? 700 : 500, minHeight: 380)
+        // Executed seamlessly on macOS 15 when pack is installed, or interactively when pack needs downloading
+        .translationTask(vm.translationTaskConfig) { session in
+            vm.isBusyTranslate = true
             let sourceText = vm.editableSourceText
             nonisolated(unsafe) let safeSession = session
+            defer {
+                vm.isBusyTranslate = false
+                vm.translationTaskConfig = nil
+            }
             do {
                 try await safeSession.prepareTranslation()
                 let response = try await safeSession.translate(sourceText)
                 vm.translatedText = response.targetText
                 vm.pendingLanguagePackDownload = nil
                 vm.errorMessage = nil
-                vm.translationDownloadConfig = nil
             } catch {
-                vm.errorMessage = "语言包下载或翻译失败：\(error.localizedDescription)"
-                vm.translationDownloadConfig = nil
+                vm.errorMessage = "离线翻译或语言包下载失败：\(error.localizedDescription)"
             }
         }
     }
@@ -499,11 +1012,13 @@ final class TextResultWindowController: NSWindowController, NSWindowDelegate {
         settings: AppSettings,
         extensionManager: ExtensionManager,
         coordinator: ExtensionWorkflowCoordinator,
+        onRecapture: @escaping (Bool) -> Void,
         onClose: @escaping () -> Void
     ) {
         self.settings = settings
         self.onClose = onClose
         self.vm = TextResultViewModel(
+            initialImage: initialImage,
             settings: settings,
             extensionManager: extensionManager,
             coordinator: coordinator,
@@ -511,7 +1026,7 @@ final class TextResultWindowController: NSWindowController, NSWindowDelegate {
         )
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 520, height: autoTranslate ? 440 : 360),
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: autoTranslate ? 460 : 380),
             styleMask: [.titled, .closable, .resizable, .miniaturizable],
             backing: .buffered,
             defer: true
@@ -531,6 +1046,7 @@ final class TextResultWindowController: NSWindowController, NSWindowDelegate {
         let rootView = TextResultView(
             vm: vm,
             isPinned: pinBinding,
+            onRecapture: onRecapture,
             onCopyAndMaybeClose: { [weak self] text in
                 let pb = NSPasteboard.general
                 pb.clearContents()
@@ -539,10 +1055,13 @@ final class TextResultWindowController: NSWindowController, NSWindowDelegate {
                 if self?.settings.ocrAutoCloseAfterCopy == true && self?.vm.showTranslationSection == false {
                     self?.close()
                 }
+            },
+            onCloseWindow: { [weak self] in
+                self?.close()
             }
         )
         window.contentViewController = NSHostingController(rootView: rootView)
-        vm.executeOCR(on: initialImage, thenTranslate: autoTranslate)
+        vm.executeOCR(thenTranslate: autoTranslate)
     }
 
     @available(*, unavailable)
@@ -551,6 +1070,7 @@ final class TextResultWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        vm.releaseImageResources()
         window?.contentViewController = nil
         onClose()
     }

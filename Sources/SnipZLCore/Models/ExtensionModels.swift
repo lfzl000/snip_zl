@@ -98,10 +98,68 @@ public struct InstalledExtensionMetadata: Codable, Sendable, Equatable {
     }
 }
 
+/// Supported language choice descriptor for OCR & Translation preferences.
+public struct SupportedLanguageOption: Identifiable, Hashable, Sendable {
+    public let id: String
+    public let displayName: String
+
+    public init(id: String, displayName: String) {
+        self.id = id
+        self.displayName = displayName
+    }
+
+    public static let ocrPresets: [SupportedLanguageOption] = [
+        SupportedLanguageOption(id: "zh-Hans", displayName: "简体中文"),
+        SupportedLanguageOption(id: "zh-Hant", displayName: "繁體中文"),
+        SupportedLanguageOption(id: "en-US", displayName: "English"),
+        SupportedLanguageOption(id: "ja-JP", displayName: "日本語"),
+        SupportedLanguageOption(id: "ko-KR", displayName: "한국어")
+    ]
+
+    public static let translationLanguages: [SupportedLanguageOption] = [
+        SupportedLanguageOption(id: "zh-Hans", displayName: "简体中文"),
+        SupportedLanguageOption(id: "zh-Hant", displayName: "繁體中文"),
+        SupportedLanguageOption(id: "en-US", displayName: "English"),
+        SupportedLanguageOption(id: "ja-JP", displayName: "日本語"),
+        SupportedLanguageOption(id: "ko-KR", displayName: "한국어"),
+        SupportedLanguageOption(id: "fr-FR", displayName: "Français"),
+        SupportedLanguageOption(id: "de-DE", displayName: "Deutsch"),
+        SupportedLanguageOption(id: "es-ES", displayName: "Español")
+    ]
+}
+
+/// Real-time download progress snapshot for on-demand extensions.
+public struct ExtensionDownloadProgress: Sendable, Equatable {
+    public let fraction: Double
+    public let downloadedBytes: Int64
+    public let totalBytes: Int64
+    public let bytesPerSecond: Double
+
+    public init(
+        fraction: Double,
+        downloadedBytes: Int64 = 0,
+        totalBytes: Int64 = 0,
+        bytesPerSecond: Double = 0
+    ) {
+        self.fraction = max(0, min(1, fraction))
+        self.downloadedBytes = downloadedBytes
+        self.totalBytes = totalBytes
+        self.bytesPerSecond = bytesPerSecond
+    }
+
+    public var formattedSpeed: String {
+        guard bytesPerSecond > 1 else { return "--" }
+        if bytesPerSecond >= 1024 * 1024 {
+            return String(format: "%.1f MB/s", bytesPerSecond / (1024 * 1024))
+        }
+        return String(format: "%.0f KB/s", bytesPerSecond / 1024)
+    }
+}
+
 /// UI-facing installation status for each downloadable extension.
 public enum ExtensionInstallState: Sendable, Equatable {
     case notInstalled
-    case downloading(progress: Double)
+    case downloading(ExtensionDownloadProgress)
     case verifying
     case installed(InstalledExtensionMetadata)
     case failed(message: String)
@@ -111,13 +169,23 @@ public enum ExtensionInstallState: Sendable, Equatable {
         return false
     }
 
+    public var installedMetadata: InstalledExtensionMetadata? {
+        if case .installed(let meta) = self { return meta }
+        return nil
+    }
+
     public var statusLabel: String {
         switch self {
-        case .notInstalled: return "未安装（按需下载）"
-        case .downloading(let progress): return String(format: "下载中 %.0f%%", progress * 100)
-        case .verifying: return "正在校验完整性…"
-        case .installed(let meta): return "已安装 v\(meta.version)"
-        case .failed(let message): return "安装失败：\(message)"
+        case .notInstalled:
+            return "未安装（按需下载）"
+        case .downloading(let progress):
+            return String(format: "下载中 %.0f%%（%@）", progress.fraction * 100, progress.formattedSpeed)
+        case .verifying:
+            return "正在校验哈希与签名…"
+        case .installed(let meta):
+            return "已安装 v\(meta.version)"
+        case .failed(let message):
+            return "安装失败：\(message)"
         }
     }
 }

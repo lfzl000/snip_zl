@@ -7,15 +7,17 @@ final class CaptureToolbarView: NSView {
     struct Callbacks {
         let onSelectTool: (AnnotationToolKind) -> Void
         let onSelectColor: (RGBA) -> Void
+        let onPickCustomColor: () -> Void
         let onSelectStrokeWidth: (CGFloat) -> Void
         let onSelectFontSize: (CGFloat) -> Void
         let onToggleFilled: () -> Void
+        let onToggleCornerRadius: () -> Void
         let onSelectBackdrop: (TextBackdropStyle) -> Void
         let onUndo: () -> Void
         let onRedo: () -> Void
-        let onScrollCapture: () -> Void
-        let onOCR: () -> Void
-        let onTranslate: () -> Void
+        let onScrollCapture: (() -> Void)?
+        let onOCR: (() -> Void)?
+        let onTranslate: (() -> Void)?
         let onCancel: () -> Void
         let onSave: () -> Void
         let onCopy: () -> Void
@@ -42,10 +44,17 @@ final class CaptureToolbarView: NSView {
     private var toolButtons: [AnnotationToolKind: NSButton] = [:]
     private var undoButton: NSButton!
     private var redoButton: NSButton!
+    private var scrollButton: NSButton?
+    private var ocrButton: NSButton?
+    private var ocrDownloadBadge: NSImageView?
+    private var translateButton: NSButton?
+    private var translateDownloadBadge: NSImageView?
 
     private var colorButtons: [(RGBA, NSButton)] = []
+    private var customColorButton: NSButton!
     private var sizeButtons: [NSButton] = []
     private var fillToggleButton: NSButton!
+    private var cornerRadiusButton: NSButton!
     private var backdropSegmented: NSSegmentedControl!
 
     private var activeTool: AnnotationToolKind = .select
@@ -53,6 +62,7 @@ final class CaptureToolbarView: NSView {
     private var activeStrokeWidth: CGFloat = 4.0
     private var activeFontSize: CGFloat = 24.0
     private var activeFilled: Bool = false
+    private var activeCornerRadius: CGFloat = 0.0
     private var activeBackdrop: TextBackdropStyle = .shadow
     private var showsStyleStrip: Bool = false
 
@@ -84,13 +94,36 @@ final class CaptureToolbarView: NSView {
         return primarySize
     }
 
+    func updateExtensionBadges(
+        ocrInstalled: Bool,
+        ocrEnabled: Bool,
+        translateInstalled: Bool,
+        translateEnabled: Bool
+    ) {
+        ocrButton?.isHidden = !ocrEnabled
+        ocrDownloadBadge?.isHidden = ocrInstalled || !ocrEnabled
+        ocrButton?.toolTip = ocrInstalled
+            ? "文字提取 OCR"
+            : "文字提取 OCR（未安装，点击按需下载）"
+
+        translateButton?.isHidden = !translateEnabled
+        translateDownloadBadge?.isHidden = translateInstalled || !translateEnabled
+        translateButton?.toolTip = translateInstalled
+            ? "截图翻译"
+            : "截图翻译（未安装，点击按需下载）"
+
+        relayout()
+    }
+
     func updateState(
         tool: AnnotationToolKind,
+        selectedAnnotationKind: AnnotationToolKind? = nil,
         hasSelectedAnnotation: Bool,
         color: RGBA,
         strokeWidth: CGFloat,
         fontSize: CGFloat,
         filled: Bool,
+        cornerRadius: CGFloat,
         backdrop: TextBackdropStyle,
         canUndo: Bool,
         canRedo: Bool
@@ -100,6 +133,7 @@ final class CaptureToolbarView: NSView {
         activeStrokeWidth = strokeWidth
         activeFontSize = fontSize
         activeFilled = filled
+        activeCornerRadius = cornerRadius
         activeBackdrop = backdrop
         showsStyleStrip = (tool != .select) || hasSelectedAnnotation
 
@@ -114,17 +148,50 @@ final class CaptureToolbarView: NSView {
         undoButton.isEnabled = canUndo
         redoButton.isEnabled = canRedo
 
+        var matchedPreset = false
         for (preset, btn) in colorButtons {
             let selected = (preset == color)
+            if selected { matchedPreset = true }
             btn.layer?.borderColor = selected
                 ? NSColor.white.cgColor
                 : NSColor(white: 1, alpha: 0.25).cgColor
             btn.layer?.borderWidth = selected ? 2.5 : 1.0
         }
 
-        let isTextMode = (tool == .text)
-        fillToggleButton.isHidden = !(tool == .rectangle || tool == .ellipse)
+        // Highlight custom color picker swatch when using a non-preset color
+        if !matchedPreset {
+            customColorButton.layer?.backgroundColor = NSColor(
+                srgbRed: color.red,
+                green: color.green,
+                blue: color.blue,
+                alpha: color.alpha
+            ).cgColor
+            customColorButton.layer?.borderColor = NSColor.white.cgColor
+            customColorButton.layer?.borderWidth = 2.2
+        } else {
+            customColorButton.layer?.backgroundColor = NSColor(white: 1, alpha: 0.12).cgColor
+            customColorButton.layer?.borderColor = NSColor(white: 1, alpha: 0.28).cgColor
+            customColorButton.layer?.borderWidth = 1.0
+        }
+
+        let effectiveStyleTool = (tool != .select) ? tool : (selectedAnnotationKind ?? .rectangle)
+        let isTextMode = (effectiveStyleTool == .text)
+        let isRectMode = (effectiveStyleTool == .rectangle)
+        let isShapeMode = (effectiveStyleTool == .rectangle || effectiveStyleTool == .ellipse)
+
+        fillToggleButton.isHidden = !isShapeMode
         fillToggleButton.contentTintColor = filled ? .controlAccentColor : NSColor(white: 0.85, alpha: 1)
+        fillToggleButton.toolTip = filled ? "半透明填充（点击切为空心）" : "空心描边（点击切为半透明填充）"
+
+        cornerRadiusButton.isHidden = !isRectMode
+        let isRounded = cornerRadius > 0.5
+        cornerRadiusButton.image = NSImage(
+            systemSymbolName: isRounded ? "squircle" : "square",
+            accessibilityDescription: "圆角切换"
+        )
+        cornerRadiusButton.contentTintColor = isRounded ? .controlAccentColor : NSColor(white: 0.85, alpha: 1)
+        cornerRadiusButton.toolTip = isRounded ? "圆角矩形（点击切为直角）" : "直角矩形（点击切为圆角）"
+
         backdropSegmented.isHidden = !isTextMode
         switch backdrop {
         case .none: backdropSegmented.selectedSegment = 0
@@ -134,7 +201,9 @@ final class CaptureToolbarView: NSView {
 
         let currentSizes = isTextMode ? Self.fontPresets : Self.strokePresets
         let activeVal = isTextMode ? fontSize : strokeWidth
+        let labels = isTextMode ? ["小", "中", "大"] : ["细", "中", "粗"]
         for (idx, btn) in sizeButtons.enumerated() where idx < currentSizes.count {
+            btn.title = labels[idx]
             let isSelected = abs(currentSizes[idx] - activeVal) < 1.1
             btn.layer?.backgroundColor = isSelected
                 ? NSColor.controlAccentColor.cgColor
@@ -178,7 +247,12 @@ final class CaptureToolbarView: NSView {
         ]
 
         for (kind, symbol, tip) in tools {
-            let btn = makeIconButton(symbol: symbol, tooltip: tip, tag: tools.firstIndex(where: { $0.0 == kind }) ?? 0, action: #selector(handleToolClick(_:)))
+            let btn = makeIconButton(
+                symbol: symbol,
+                tooltip: tip,
+                tag: tools.firstIndex(where: { $0.0 == kind }) ?? 0,
+                action: #selector(handleToolClick(_:))
+            )
             toolButtons[kind] = btn
             stack.addArrangedSubview(btn)
         }
@@ -190,19 +264,42 @@ final class CaptureToolbarView: NSView {
         stack.addArrangedSubview(undoButton)
         stack.addArrangedSubview(redoButton)
 
-        stack.addArrangedSubview(makeDivider())
+        if callbacks.onScrollCapture != nil || callbacks.onOCR != nil || callbacks.onTranslate != nil {
+            stack.addArrangedSubview(makeDivider())
 
-        let scrollBtn = makeIconButton(symbol: "arrow.down.to.line", tooltip: "滚动长截图（手动穿透滚动）", action: #selector(handleScrollCapture))
-        let ocrBtn = makeIconButton(symbol: "doc.text.viewfinder", tooltip: "文字提取 OCR（按需扩展）", action: #selector(handleOCR))
-        let translateBtn = makeIconButton(symbol: "translate", tooltip: "截图翻译（按需扩展）", action: #selector(handleTranslate))
-        stack.addArrangedSubview(scrollBtn)
-        stack.addArrangedSubview(ocrBtn)
-        stack.addArrangedSubview(translateBtn)
+            if callbacks.onScrollCapture != nil {
+                let sBtn = makeIconButton(symbol: "arrow.down.to.line", tooltip: "滚动长截图（手动穿透滚动）", action: #selector(handleScrollCapture))
+                scrollButton = sBtn
+                stack.addArrangedSubview(sBtn)
+            }
+
+            if callbacks.onOCR != nil {
+                let (btn, badge) = makeBadgedIconButton(
+                    symbol: "doc.text.viewfinder",
+                    tooltip: "文字提取 OCR（按需扩展）",
+                    action: #selector(handleOCR)
+                )
+                ocrButton = btn
+                ocrDownloadBadge = badge
+                stack.addArrangedSubview(btn)
+            }
+
+            if callbacks.onTranslate != nil {
+                let (btn, badge) = makeBadgedIconButton(
+                    symbol: "translate",
+                    tooltip: "截图翻译（按需扩展）",
+                    action: #selector(handleTranslate)
+                )
+                translateButton = btn
+                translateDownloadBadge = badge
+                stack.addArrangedSubview(btn)
+            }
+        }
 
         stack.addArrangedSubview(makeDivider())
 
         let cancelBtn = makeIconButton(symbol: "xmark", tooltip: "取消退出 (Esc)", action: #selector(handleCancel))
-        let saveBtn = makeIconButton(symbol: "square.and.arrow.down", tooltip: "保存图片 (⌘S)", action: #selector(handleSave))
+        let saveBtn = makeIconButton(symbol: "square.and.arrow.down", tooltip: "保存图片 (⌘S / ⌘⇧S 另存为)", action: #selector(handleSave))
 
         let copyBtn = makeIconButton(symbol: "checkmark", tooltip: "复制到剪贴板并完成 (Enter / ⌘C)", action: #selector(handleCopy))
         copyBtn.contentTintColor = .white
@@ -263,6 +360,28 @@ final class CaptureToolbarView: NSView {
             stack.addArrangedSubview(btn)
         }
 
+        // Custom color wheel picker button
+        customColorButton = NSButton(frame: NSRect(x: 0, y: 0, width: 20, height: 20))
+        customColorButton.image = NSImage(systemSymbolName: "paintpalette.fill", accessibilityDescription: "自定义色盘")
+        customColorButton.imagePosition = .imageOnly
+        customColorButton.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 11, weight: .medium)
+        customColorButton.isBordered = false
+        customColorButton.wantsLayer = true
+        customColorButton.layer?.cornerRadius = 10
+        customColorButton.layer?.backgroundColor = NSColor(white: 1, alpha: 0.12).cgColor
+        customColorButton.layer?.borderColor = NSColor(white: 1, alpha: 0.28).cgColor
+        customColorButton.layer?.borderWidth = 1.0
+        customColorButton.contentTintColor = .white
+        customColorButton.toolTip = "自定义颜色色盘…"
+        customColorButton.target = self
+        customColorButton.action = #selector(handleCustomColorClick)
+        customColorButton.translatesAutoresizingMaskIntoConstraints = false
+        NSLayoutConstraint.activate([
+            customColorButton.widthAnchor.constraint(equalToConstant: 20),
+            customColorButton.heightAnchor.constraint(equalToConstant: 20)
+        ])
+        stack.addArrangedSubview(customColorButton)
+
         stack.addArrangedSubview(makeDivider())
 
         // 3 thickness / font-size pills
@@ -292,6 +411,14 @@ final class CaptureToolbarView: NSView {
         )
         stack.addArrangedSubview(fillToggleButton)
 
+        // Sharp / rounded corner toggle for Rectangle
+        cornerRadiusButton = makeIconButton(
+            symbol: "square",
+            tooltip: "切换直角 / 圆角矩形",
+            action: #selector(handleToggleCornerRadius)
+        )
+        stack.addArrangedSubview(cornerRadiusButton)
+
         // Text backdrop selector
         backdropSegmented = NSSegmentedControl(
             labels: ["无底", "阴影", "胶囊"],
@@ -311,6 +438,28 @@ final class CaptureToolbarView: NSView {
             stack.topAnchor.constraint(equalTo: styleContainer.topAnchor),
             stack.bottomAnchor.constraint(equalTo: styleContainer.bottomAnchor)
         ])
+    }
+
+    private func makeBadgedIconButton(
+        symbol: String,
+        tooltip: String,
+        action: Selector
+    ) -> (NSButton, NSImageView) {
+        let btn = makeIconButton(symbol: symbol, tooltip: tooltip, action: action)
+        let badge = NSImageView()
+        badge.image = NSImage(systemSymbolName: "arrow.down.circle.fill", accessibilityDescription: "需下载")
+        badge.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 8.5, weight: .bold)
+        badge.contentTintColor = .systemCyan
+        badge.isHidden = true
+        badge.translatesAutoresizingMaskIntoConstraints = false
+        btn.addSubview(badge)
+        NSLayoutConstraint.activate([
+            badge.trailingAnchor.constraint(equalTo: btn.trailingAnchor, constant: -1),
+            badge.topAnchor.constraint(equalTo: btn.topAnchor, constant: 1),
+            badge.widthAnchor.constraint(equalToConstant: 10),
+            badge.heightAnchor.constraint(equalToConstant: 10)
+        ])
+        return (btn, badge)
     }
 
     private func relayout() {
@@ -376,13 +525,16 @@ final class CaptureToolbarView: NSView {
         let order: [AnnotationToolKind] = [.rectangle, .ellipse, .line, .arrow, .text]
         guard sender.tag >= 0, sender.tag < order.count else { return }
         let clicked = order[sender.tag]
-        // Clicking the already active drawing tool toggles back to selection mode
         callbacks.onSelectTool(clicked == activeTool ? .select : clicked)
     }
 
     @objc private func handleColorClick(_ sender: NSButton) {
         guard sender.tag >= 0, sender.tag < Self.presetColors.count else { return }
         callbacks.onSelectColor(Self.presetColors[sender.tag].0)
+    }
+
+    @objc private func handleCustomColorClick() {
+        callbacks.onPickCustomColor()
     }
 
     @objc private func handleSizeClick(_ sender: NSButton) {
@@ -396,6 +548,7 @@ final class CaptureToolbarView: NSView {
     }
 
     @objc private func handleToggleFill() { callbacks.onToggleFilled() }
+    @objc private func handleToggleCornerRadius() { callbacks.onToggleCornerRadius() }
 
     @objc private func handleBackdropChange(_ sender: NSSegmentedControl) {
         switch sender.selectedSegment {
@@ -408,9 +561,9 @@ final class CaptureToolbarView: NSView {
 
     @objc private func handleUndo() { callbacks.onUndo() }
     @objc private func handleRedo() { callbacks.onRedo() }
-    @objc private func handleScrollCapture() { callbacks.onScrollCapture() }
-    @objc private func handleOCR() { callbacks.onOCR() }
-    @objc private func handleTranslate() { callbacks.onTranslate() }
+    @objc private func handleScrollCapture() { callbacks.onScrollCapture?() }
+    @objc private func handleOCR() { callbacks.onOCR?() }
+    @objc private func handleTranslate() { callbacks.onTranslate?() }
     @objc private func handleCancel() { callbacks.onCancel() }
     @objc private func handleSave() { callbacks.onSave() }
     @objc private func handleCopy() { callbacks.onCopy() }

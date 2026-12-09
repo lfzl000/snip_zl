@@ -151,6 +151,7 @@ public struct HotkeyConflictDetector: Sendable {
         KeyCombo(keyCode: UInt32(kVK_ANSI_T), modifiers: .command): "新建标签页",
         KeyCombo(keyCode: UInt32(kVK_ANSI_R), modifiers: .command): "刷新 / 运行",
         KeyCombo(keyCode: UInt32(kVK_ANSI_H), modifiers: .command): "隐藏当前应用",
-        KeyCombo(keyCode: UInt32(kVK_ANSI_M), modifiers: .command): "最小化窗口"
+        KeyCombo(keyCode: UInt32(kVK_ANSI_M), modifiers: .command): "最小化窗口",
+        KeyCombo(keyCode: UInt32(kVK_Space), modifiers: .command): "聚焦搜索 / 启动器"
     ]
 }
